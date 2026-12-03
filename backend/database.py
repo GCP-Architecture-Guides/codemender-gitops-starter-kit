@@ -802,7 +802,7 @@ def calculate_sku_cost_breakdown(model_name: str, input_tokens: int, output_toke
       $9.00 out / $0.15 cache), Pro rates for 'pro' models, else Gemini 2.5 Flash Single-Tier 1x
       ($0.15 in / $0.60 out / $2.50 think / $0.0375 cache).
     """
-    model_str = (model_name or "gemini-3.8-flash").lower()
+    model_str = (model_name or "gemini-4-hydrogen").lower()
     
     # 1. CodeMender Core Tasks (Dual-Tier 2x charge); decided by task type only, never by model name
     if is_codemender_cli_task(task_type):
@@ -825,7 +825,7 @@ def calculate_sku_cost_breakdown(model_name: str, input_tokens: int, output_toke
         cost_if_uncached = (input_tokens * 2.50 + output_tokens * 10.00 + thoughts_tokens * 10.00) / 1_000_000.0
         cached_savings = max(0.0, cost_if_uncached - total_cost)
 
-    elif "3.8" in model_str or "3.5" in model_str:
+    elif "3.8" in model_str or "3.5" in model_str or "gemini-4-" in model_str or "hydrogen" in model_str:
         # Helper agents on Gemini 3.8/3.5 Flash: Layer 1 compute SKU only (no CodeMender licence)
         non_cached_input = max(0, input_tokens - cached_tokens)
         compute_cost = (non_cached_input * 1.50 + cached_tokens * 0.15 + output_tokens * 9.00 + thoughts_tokens * 9.00) / 1_000_000.0

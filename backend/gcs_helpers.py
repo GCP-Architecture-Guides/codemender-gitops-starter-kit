@@ -16,6 +16,7 @@
 # This demo code is not built for production workload.
 
 import os
+import re
 import shutil
 import logging
 from pathlib import Path
@@ -286,4 +287,47 @@ def upload_codemender_state_bundle(commit_sha: str, workspace_path: str | None =
         return True
     except Exception as e:
         logger.error(f"Failed to upload {_CM_PROJECT_FILE} to GCS: {e}")
+        return False
+
+
+def _repo_profile_blob_path(repo_name: str, profile_hash: str, archive_name: str) -> str:
+    """GCS object path for cached monorepo runtime profiles (shared across PRs)."""
+    safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", (repo_name or "default").strip("/")) or "default"
+    ext = ".tar.zst" if archive_name.endswith(".tar.zst") else ".tar.gz"
+    return f"_repo_profiles/{safe_repo}/profile-{profile_hash}{ext}"
+
+
+def upload_repo_profile(repo_name: str, profile_hash: str, archive_path: str) -> bool:
+    """Uploads a cached monorepo runtime profile archive to GCS. Never raises."""
+    if os.getenv("MOCK_MODE") == "true" or not repo_name or not profile_hash or not os.path.isfile(archive_path):
+        return False
+    try:
+        storage_client = storage.Client()
+        bucket = storage_client.bucket(_artifacts_bucket_name())
+        gcs_blob_path = _repo_profile_blob_path(repo_name, profile_hash, archive_path)
+        bucket.blob(gcs_blob_path).upload_from_filename(archive_path)
+        logger.info(f"Uploaded repo profile archive to GCS at {gcs_blob_path}")
+        return True
+    except Exception as e:
+        logger.warning(f"Failed to upload repo profile archive to GCS: {e}")
+        return False
+
+
+def download_repo_profile(repo_name: str, profile_hash: str, dest_path: str) -> bool:
+    """Downloads a cached monorepo runtime profile archive from GCS if present."""
+    if os.getenv("MOCK_MODE") == "true" or not repo_name or not profile_hash:
+        return False
+    try:
+        storage_client = storage.Client()
+        bucket = storage_client.bucket(_artifacts_bucket_name())
+        gcs_blob_path = _repo_profile_blob_path(repo_name, profile_hash, dest_path)
+        blob = bucket.blob(gcs_blob_path)
+        if not blob.exists():
+            return False
+        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+        blob.download_to_filename(dest_path)
+        logger.info(f"Hydrated repo profile archive from GCS: {gcs_blob_path}")
+        return True
+    except Exception as e:
+        logger.warning(f"Failed to download repo profile archive from GCS: {e}")
         return False

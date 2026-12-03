@@ -95,12 +95,20 @@ class RetryScheduleTest(unittest.TestCase):
                 self.assertLessEqual(delay, base + 2.0)
 
     def test_model_fallback_chain_never_repeats_a_model(self):
-        tried = {"gemini-3.8-flash"}
+        tried = {"gemini-4-hydrogen"}
+        self.assertEqual(cm_tools._next_fallback_model("gemini-4-hydrogen", tried), "gemini-3.8-flash")
+        tried.add("gemini-3.8-flash")
         self.assertEqual(cm_tools._next_fallback_model("gemini-3.8-flash", tried), "gemini-3.7-flash")
         tried.add("gemini-3.7-flash")
         self.assertEqual(cm_tools._next_fallback_model("gemini-3.7-flash", tried), "gemini-3.5-flash")
         tried.add("gemini-3.5-flash")
         self.assertIsNone(cm_tools._next_fallback_model("gemini-3.5-flash", tried))
+
+    def test_resolve_model_defaults_to_gemini_4_hydrogen(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(cm_tools.resolve_model("scan"), "gemini-4-hydrogen")
+            self.assertEqual(cm_tools.resolve_model("scan", "hydrogen"), "gemini-4-hydrogen")
+            self.assertEqual(cm_tools.resolve_model("fix", "4-neon"), "gemini-4-neon")
 
     def test_model_rejection_detection(self):
         rejected = [

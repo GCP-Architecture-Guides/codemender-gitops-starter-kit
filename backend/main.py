@@ -807,33 +807,20 @@ def filter_findings_by_targets(findings: list[dict], target_ids: list[str]) -> l
     return select_findings(findings, target_ids)[0]
 
 def ensure_codemender_config():
-    """Ensures that CodeMender global config exists and supports all extensions including .tf."""
+    """Ensures CodeMender global config and command policy match CLI v0.25.0 schemas."""
     import os
+    from monorepo_profile import render_cm_config_yaml, render_command_policy_yaml
+
     cfg_dir = os.path.expanduser("~/.codemender")
     os.makedirs(cfg_dir, exist_ok=True)
     cfg_path = os.path.join(cfg_dir, "config.yaml")
-    
-    # Pre-defined config contents with .tf support and headless non-interactive settings
-    default_model = os.getenv("GEMINI_MODEL_NAME", "gemini-3.8-flash")
-    config_content = f"""# CodeMender CLI configuration.
-model: "{default_model}"
+    policy_path = os.path.join(cfg_dir, "command_policy.yaml")
 
-scan:
-  extensions:
-    include: [".py", ".java", ".go", ".js", ".ts", ".c", ".cc", ".cpp", ".h", ".rb", ".php", ".sh", ".tf"]
-    exclude: [".min.js", ".generated.go", ".pb.go"]
-  max_file_size_kb: 500
-  incremental: true
-
-output:
-  format: table
-
-tools:
-  confirm_commands: false
-  confirm_writes: false
-"""
+    default_model = os.getenv("GEMINI_MODEL_NAME", "gemini-4-hydrogen")
     with open(cfg_path, "w") as f:
-        f.write(config_content)
+        f.write(render_cm_config_yaml(default_model))
+    with open(policy_path, "w") as f:
+        f.write(render_command_policy_yaml())
     logger.info(f"Verified CodeMender global configuration with .tf support at {cfg_path}")
 
 
@@ -1042,6 +1029,15 @@ async def _process_pr_scan_event(payload: dict, run_id: str = None):
 
         # Pre-initialize global config so that headless runs have non-interactive configurations
         ensure_codemender_config()
+
+        if os.getenv("MOCK_MODE") != "true" and git_ws.workspace_path.is_dir():
+            try:
+                from monorepo_profile import profile_workspace
+                profile = await asyncio.to_thread(profile_workspace, str(git_ws.workspace_path), repo_name=repo_name)
+                if profile.get("is_monorepo"):
+                    append_scan_step(head_sha, "workspace", f"Monorepo profile hydrated ({profile['file_count']} files; cache_hit={profile['cache_hit']}).")
+            except Exception as prof_err:
+                logger.warning(f"Monorepo profile hydration skipped for {head_sha[:7]}: {prof_err}")
 
         # 4. Cumulative Merge-Base Diff Resolution across all commits in PR
         changed_files = await git_ws.get_cumulative_diff_files(base_branch=base_branch)
@@ -1851,7 +1847,12 @@ async def _verify_findings_task(repo_name: str, commit_sha: str, finding_ids: li
         active_tasks[commit_sha] = run_id
         heartbeat = asyncio.create_task(post_periodic_progress(repo_name, commit_sha, pr_number, is_pr, token, task_type="verify", run_id=run_id))
 
-        await ensure_workspace(commit_sha, branch, repo_name=repo_name, pr_number=pr_number)
+        verify_target_files = [
+            tv.get("file_path") or tv.get("filepath")
+            for tv in to_verify
+            if tv.get("file_path") or tv.get("filepath")
+        ]
+        await ensure_workspace(commit_sha, branch, repo_name=repo_name, pr_number=pr_number, target_files=verify_target_files)
 
         # Hydrate CodeMender state bundle from GCS if available (Fast-path optimization)
         from gcs_helpers import download_codemender_state_bundle
@@ -2247,7 +2248,12 @@ async def _fix_findings_task(repo_name: str, commit_sha: str, finding_ids: list[
         heartbeat = asyncio.create_task(post_periodic_progress(repo_name, commit_sha, pr_number, is_pr, token, task_type="patch", run_id=run_id))
 
         # Ensure local checkout is ready (pinned to the scanned commit)
-        await ensure_workspace(commit_sha, branch, repo_name=repo_name, pr_number=pr_number)
+        fix_target_files = [
+            tf.get("file_path") or tf.get("filepath")
+            for tf in to_fix
+            if tf.get("file_path") or tf.get("filepath")
+        ]
+        await ensure_workspace(commit_sha, branch, repo_name=repo_name, pr_number=pr_number, target_files=fix_target_files)
         
         workspace_path = f"/tmp/session-{commit_sha}"
         
@@ -2320,10 +2326,14 @@ async def _fix_findings_task(repo_name: str, commit_sha: str, finding_ids: list[
                 else:
                     logger.info(f"⚡ Fast-path active: Fixing finding {fid} directly using hydrated state.")
                 
-                from cm_tools import _run_cm_cmd, resolve_model
+                from cm_tools import _cm_duration_arg, _run_cm_cmd, cm_profile_context_args, resolve_model
                 fix_model = resolve_model("fix", None, commit_sha)
                 append_scan_step(commit_sha, "fix", f"Executing CodeMender fix engine (cm fix {local_finding_id} -y --model {fix_model})...")
-                await _run_cm_cmd(["cm", "fix", local_finding_id, "-y", "--bypass-warning", "--model", fix_model], commit_sha)
+                await _run_cm_cmd([
+                    "cm", "fix", local_finding_id, "-y", "--bypass-warning",
+                    "--plain", "--no-reset", "--duration", _cm_duration_arg("cm_fix"),
+                    "--model", fix_model, *cm_profile_context_args(commit_sha),
+                ], commit_sha)
                 
                 # Stage new, modified and deleted files (not just tracked edits) and commit without
                 # [skip ci]; returns None when the fix engine changed nothing.
@@ -3499,7 +3509,7 @@ async def api_analytics_chat(payload: dict, request: Request):
     return {"response": response}
 
 
-async def ensure_workspace(commit_sha: str, branch: str, repo_name: str = None, pr_number=None):
+async def ensure_workspace(commit_sha: str, branch: str, repo_name: str = None, pr_number=None, target_files: list[str] | None = None):
     """Checks out exactly ``commit_sha`` in /tmp/session-{commit_sha} for verify/fix.
 
     Verify and fix must run on the commit that was scanned, not on the branch tip: the workspace is
@@ -3563,6 +3573,17 @@ async def ensure_workspace(commit_sha: str, branch: str, repo_name: str = None, 
         except subprocess.TimeoutExpired as init_err:
             raise RuntimeError(f"cm init timed out after {init_timeout:.0f}s") from init_err
     ensure_codemender_config()
+
+    if os.getenv("MOCK_MODE") != "true" and os.path.isdir(workspace_path):
+        try:
+            from monorepo_profile import compute_sparse_paths, profile_workspace
+            profile = await asyncio.to_thread(profile_workspace, workspace_path, repo_name=repo_name)
+            if profile.get("is_monorepo") and target_files:
+                sparse_dirs = compute_sparse_paths(workspace_path, target_files)
+                if sparse_dirs:
+                    await git_ws.apply_sparse_checkout(sparse_dirs)
+        except Exception as prof_err:
+            logger.warning(f"Monorepo profile / sparse-checkout skipped for {commit_sha[:7]}: {prof_err}")
 
     # 3. Restore state database from GCS (if exists) after cm init so it is not overwritten.
     try:

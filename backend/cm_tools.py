@@ -385,6 +385,7 @@ _CM_ENV_ALLOWLIST = frozenset({
     "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_LOCATION",
     "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME",
     "CM_TEAM_ID", "CM_DISABLE_MODEL_FALLBACK", "CM_HOME", "CM_DISABLE_SANDBOX",
+    "CM_STALL_DETECTION", "CM_REPO_ROOT", "CM_PLAIN", "CM_SKIP_TOOLCHAIN_CHECK",
     "K_SERVICE", "K_REVISION",
 })
 # Never forwarded, even when allowlisted.
@@ -404,12 +405,12 @@ _CM_ERROR_TAIL_CHARS = 2000
 _CM_STATE_EXCLUDES = (".codemender", ".cm_project", ".exploit", ".codemender.yaml")
 
 # Per-run deadline of each CLI command. A timed-out run is never retried (one long run per
-# command), so these bound how long find/verify/fix can take. Values are clamped to 60-3000 s.
+# command), so these bound how long find/verify/fix can take. Values are clamped to 60-3600 s.
 _CM_TIMEOUT_ENV_VARS = {"cm_find": "CM_FIND_TIMEOUT_SEC", "cm_verify": "CM_VERIFY_TIMEOUT_SEC", "cm_fix": "CM_FIX_TIMEOUT_SEC"}
 _CM_TIMEOUT_DEFAULTS_SEC = {"cm_find": 600.0, "cm_verify": 1200.0, "cm_fix": 1200.0}
 _CM_OTHER_TIMEOUT_SEC = 360.0  # cm init and any other subcommand (fixed)
 _CM_TIMEOUT_MIN_SEC = 60.0
-_CM_TIMEOUT_MAX_SEC = 3000.0
+_CM_TIMEOUT_MAX_SEC = 3600.0
 
 # Retry classification reads only the CLI's final error output: the last line starting with
 # "Error" among the last _CM_ERROR_TAIL_LINES non-empty lines, else those lines.
@@ -445,7 +446,7 @@ _MODEL_REJECTION_RE = re.compile(
     r"Unsupported model|Requests ending with a model turn are not supported|\bmodel\b[^\n]{0,200}?\bwas not found",
     re.IGNORECASE,
 )
-_MODEL_FALLBACK_CHAIN = ("gemini-3.7-flash", "gemini-3.5-flash")
+_MODEL_FALLBACK_CHAIN = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash")
 
 # Telemetry attribution (pr_number, event_type, is_draft) for the cm token-usage rows logged by
 # _log_cm_attempt_usage lives in task_context, so database.log_token_usage reads the
@@ -477,7 +478,7 @@ def cm_command_timeout(task: str) -> float:
     """Deadline in seconds for one run of a CodeMender CLI task ('cm_find', 'cm_verify', 'cm_fix', ...).
 
     find/verify/fix read CM_FIND_TIMEOUT_SEC / CM_VERIFY_TIMEOUT_SEC / CM_FIX_TIMEOUT_SEC (defaults
-    600 / 1200 / 1200). Values are clamped to 60-3000 s; an unparsable or non-finite value falls
+    600 / 1200 / 1200). Values are clamped to 60-3600 s; an unparsable or non-finite value falls
     back to the default. cm init and every other subcommand keep the fixed 360 s.
     """
     default = _CM_TIMEOUT_DEFAULTS_SEC.get(task, _CM_OTHER_TIMEOUT_SEC)
@@ -498,17 +499,44 @@ def cm_command_timeout(task: str) -> float:
     return clamped
 
 
-def cm_verify_context_args() -> list:
+def _cm_duration_arg(task: str) -> str:
+    """CLI `--duration` flag value inside `cm_command_timeout(task)` so cm stops cleanly first."""
+    budget = max(30, int(cm_command_timeout(task)) - 30)
+    return f"{budget}s"
+
+
+def _load_session_profile_context(session_id: str | None) -> str:
+    if not session_id:
+        return ""
+    try:
+        from monorepo_profile import load_workspace_profile_context
+        return load_workspace_profile_context(f"/tmp/session-{session_id}")
+    except Exception:
+        return ""
+
+
+def cm_profile_context_args(session_id: str | None = None) -> list:
+    """`--context <text>` argv elements derived from cached neutral runtime profile, if present."""
+    profile_ctx = _load_session_profile_context(session_id)
+    return ["--context", profile_ctx] if profile_ctx else []
+
+
+def cm_verify_context_args(session_id: str | None = None) -> list:
     """`--context <text>` argv elements for `cm verify` (never a shell string).
 
     The text is CM_VERIFY_CONTEXT when that variable is set (an empty value disables the flag),
-    else the default runtime guidance (_DEFAULT_CM_VERIFY_CONTEXT).
+    else the default runtime guidance (_DEFAULT_CM_VERIFY_CONTEXT), augmented with any cached
+    neutral runtime profile context for `session_id`.
     """
     text = os.environ.get("CM_VERIFY_CONTEXT")
     if text is None:
         text = _DEFAULT_CM_VERIFY_CONTEXT
     text = text.strip()
-    return ["--context", text] if text else []
+    if not text:
+        return []
+    profile_ctx = _load_session_profile_context(session_id)
+    combined = f"{text} {profile_ctx}".strip() if profile_ctx else text
+    return ["--context", combined]
 
 
 def _display_cmd(cmd: list) -> str:
@@ -889,6 +917,16 @@ async def _run_cm_cmd(cmd: list, session_id: str, run_info: dict = None) -> str:
                 log_path_match.group(1).strip() if log_path_match else None,
             )
 
+            # Exit code 50 indicates cm stopped due to execution budget / stall limit: fail closed,
+            # never report clean, and never retry another full duration window.
+            if not timeout_occurred and process.returncode == 50:
+                error_detail = redact(_tail(err_msg or stdout_text.strip()))
+                cli_err = redact(_cli_error_summary(err_msg or stdout_text))
+                summary = f"execution limit reached (exit code 50): {cli_err}" if cli_err else "execution limit reached (exit code 50)"
+                logger.error(f"CM command stopped at execution budget (exit 50): {cmd_str}. Error: {error_detail}")
+                await asyncio.to_thread(append_scan_step, session_id, step_type, f"Command incomplete (exit 50): {cmd_str}. {error_detail}")
+                raise CmCommandError(summary, error_detail)
+
             # `cm find` exits 1 when it reports findings. Exit 1 only counts as a completed scan
             # when the findings table has rows; progress text (e.g. "Found 1 source files") does not.
             find_reported = (
@@ -953,12 +991,20 @@ def resolve_model(task_type: str = "scan", requested_model: str = None, session_
     1. Explicit requested_model (e.g. from PR flag --model=pro)
     2. .codemender.yaml in workspace (/tmp/session-{session_id}/.codemender.yaml)
     3. Environment variables (CODEMENDER_FIX_MODEL, CODEMENDER_SCAN_MODEL, etc.)
-    4. Default fallback: gemini-3.8-flash
+    4. Default fallback: gemini-4-hydrogen
     """
     if requested_model:
         req = requested_model.strip().lower()
         if req in ("pro", "gemini-pro", "1.5-pro", "gemini-1.5-pro", "3.1-pro", "gemini-3.1-pro", "3.1-pro-preview", "gemini-3.1-pro-preview"):
             return "gemini-3.1-pro-preview"
+        elif req in ("hydrogen", "4-hydrogen", "gemini-4-hydrogen"):
+            return "gemini-4-hydrogen"
+        elif req in ("neon", "4-neon", "gemini-4-neon"):
+            return "gemini-4-neon"
+        elif req in ("argon", "4-argon", "gemini-4-argon"):
+            return "gemini-4-argon"
+        elif req in ("carbon", "4-carbon", "gemini-4-carbon"):
+            return "gemini-4-carbon"
         elif req in ("3.8-flash", "gemini-3.8-flash", "3.8", "flash-3.8"):
             return "gemini-3.8-flash"
         elif req in ("3.7-flash", "gemini-3.7-flash"):
@@ -994,7 +1040,7 @@ def resolve_model(task_type: str = "scan", requested_model: str = None, session_
     if os.getenv("GEMINI_MODEL_NAME"):
         return os.getenv("GEMINI_MODEL_NAME")
 
-    return "gemini-3.8-flash"
+    return "gemini-4-hydrogen"
 
 @tool
 async def cm_init(session_id: str) -> str:
@@ -1021,7 +1067,11 @@ async def cm_find(session_id: str, filepath: str, model: str = None) -> str:
     # do; the whole scan then failed. As for cm verify and cm fix, those commands run in
     # the cm sandbox (on unless an operator sets CM_DISABLE_SANDBOX) with the scrubbed
     # _CM_ENV_ALLOWLIST environment.
-    cmd = ["cm", "find", filepath, "-y", "--bypass-warning", "--model", selected_model]
+    cmd = [
+        "cm", "find", filepath, "-y", "--bypass-warning",
+        "--plain", "--enable-bash", "--duration", _cm_duration_arg("cm_find"),
+        "--model", selected_model,
+    ]
     return await _run_cm_cmd(cmd, session_id)
 
 @tool
@@ -1035,7 +1085,11 @@ async def cm_verify(session_id: str, vuln_id: str, model: str = None) -> str:
     """
     selected_model = resolve_model("verify", model, session_id)
     # Runtime guidance for the verification agent (CM_VERIFY_CONTEXT; separate argv elements).
-    cmd = ["cm", "verify", vuln_id, "-y", "--bypass-warning", "--model", selected_model, *cm_verify_context_args()]
+    cmd = [
+        "cm", "verify", vuln_id, "-y", "--bypass-warning",
+        "--plain", "--skip-toolchain-check", "--no-reset", "--duration", _cm_duration_arg("cm_verify"),
+        "--model", selected_model, *cm_verify_context_args(session_id),
+    ]
     return await _run_cm_cmd(cmd, session_id)
 
 @tool
@@ -1048,7 +1102,11 @@ async def cm_fix(session_id: str, vuln_id: str, model: str = None) -> str:
         model: Optional model override.
     """
     selected_model = resolve_model("fix", model, session_id)
-    cmd = ["cm", "fix", vuln_id, "-y", "--bypass-warning", "--model", selected_model]
+    cmd = [
+        "cm", "fix", vuln_id, "-y", "--bypass-warning",
+        "--plain", "--no-reset", "--duration", _cm_duration_arg("cm_fix"),
+        "--model", selected_model, *cm_profile_context_args(session_id),
+    ]
 
     cwd = f"/tmp/session-{session_id}"
     try:
