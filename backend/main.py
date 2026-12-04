@@ -807,7 +807,7 @@ def filter_findings_by_targets(findings: list[dict], target_ids: list[str]) -> l
     return select_findings(findings, target_ids)[0]
 
 def ensure_codemender_config():
-    """Ensures CodeMender global config and command policy match CLI v0.25.0 schemas."""
+    """Ensures CodeMender global config and command policy match CLI v0.26.0 schemas."""
     import os
     from monorepo_profile import render_cm_config_yaml, render_command_policy_yaml
 

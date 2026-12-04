@@ -81,7 +81,7 @@ Key behaviors:
 
 ```
 .
-├── Dockerfile                    # Polyglot runtime image (Python, Go, Java, Node 24 LTS, ripgrep, fd, zstd, SQLite) + cm CLI 0.25.0
+├── Dockerfile                    # Polyglot runtime image (Python, Go, Java, Node 24 LTS, ripgrep, fd, zstd, SQLite) + cm CLI 0.26.0
 ├── deploy.sh                     # One-time bootstrap: APIs, Firestore, bucket, secrets, Cloud Run services
 ├── backend/                      # FastAPI service: webhook, PR scan worker, PR commands, merge gate
 │   └── tests/                    # Unit tests (run by scripts/check.sh)
@@ -265,10 +265,10 @@ Large multi-service repositories and monorepos require substantial memory and wa
 
 **Why oversizing `codemender-backend` has minimal cost impact:** Because `codemender-backend` runs with `--min-instances=0` in `monorepo` and `standard` profiles, idle Cloud Run cost is **\$0**. You are only billed per-second during active `/scan`, `/verify`, and `/fix` jobs—a 10-minute burst on `8 vCPU / 32 GiB` costs pennies compared to repeated failed runs, retries, and developer wait time from undersized containers.
 
-### Monorepo Optimizations (`cm 0.25.0` & GCS Profile Cache)
+### Monorepo Optimizations (`cm 0.26.0` & GCS Profile Cache)
 
 Informed by real-world 138k-file monorepo benchmarks:
-- **Pin `cm 0.25.0` + `gemini-4-hydrogen` + Node 24 LTS + `ripgrep`/`fd`/`zstd`:** Uses `--plain`, `--duration` (inside the Cloud Run deadline), `--enable-bash`, `--skip-toolchain-check`, `--no-reset`, and `CM_STALL_DETECTION=on`.
+- **Pin `cm 0.26.0` + `gemini-4-hydrogen` + Node 24 LTS + `ripgrep`/`fd`/`zstd`:** Uses `--plain`, `--duration` (inside the Cloud Run deadline), `--enable-bash`, `--skip-toolchain-check`, `--no-reset`, and `CM_STALL_DETECTION=on`.
 - **Fail-Closed Exit Code `50`:** Budget/stall cutoffs (exit `50`) always fail the merge gate closed (`error`) instead of reporting a partial scan as clean.
 - **Blobless Clones & Cone Sparse-Checkout:** Remotes clone with `--filter=blob:none --no-tags`; when a repository meets `CM_MONOREPO_FILE_THRESHOLD` (default `10000` files), `/verify` and `/fix` scope checkouts via `git sparse-checkout set --cone`.
 - **GCS Neutral Runtime Profile Cache (`_repo_profiles/`):** Stores neutral language/manifest hints and a Node 24 TypeScript `module.registerHooks` loader outside the workspace (`~/.codemender/profiles/`) without copying repo instructions or polluting `git status`.

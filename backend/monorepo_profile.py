@@ -155,7 +155,7 @@ def _record_workspace_profile(workspace_path: str, profile_dir: str, profile_roo
 
 
 def render_cm_config_yaml(default_model: str = "gemini-4-hydrogen") -> str:
-    """Renders valid ~/.codemender/config.yaml aligned with CodeMender CLI v0.25.0 structs."""
+    """Renders valid ~/.codemender/config.yaml aligned with CodeMender CLI v0.26.0 structs."""
     safe_model = re.sub(r'[^A-Za-z0-9._:@/-]', '', (default_model or "gemini-4-hydrogen").strip()) or "gemini-4-hydrogen"
     return (
         "# CodeMender CLI configuration.\n"

@@ -81,13 +81,13 @@ COPY backend/ ./
 
 
 # Install the CodeMender CLI inside the container path.
-# Pinned (not the moving `stable` channel) so every build is reproducible. 0.25.0 adds
+# Pinned (not the moving `stable` channel) so every build is reproducible. 0.26.0 includes
 # native monorepo improvements (--plain, --duration, --enable-bash, --skip-toolchain-check,
 # --no-reset, stall detection, and exit-50 budget signalling). Bump deliberately when changing.
-# The download is verified against CM_CLI_SHA256 (sha256 of the 0.25.0 linux-amd64 zip);
+# The download is verified against CM_CLI_SHA256 (sha256 of the 0.26.0 linux-amd64 zip);
 # update both values together when bumping the version.
-ARG CM_CLI_VERSION=0.25.0
-ARG CM_CLI_SHA256=8e4fd10bdf7099d9f16b8ee811f7b8e184f17da331e8ea0bcbcda8c23fa33ad8
+ARG CM_CLI_VERSION=0.26.0
+ARG CM_CLI_SHA256=3b43b2f74e3f5949379904e59acada53a3fdb6c7de8720bb97c65a7a966d79ff
 RUN curl -fsSL -o cm-linux-amd64.zip "https://artifactregistry.googleapis.com/download/v1/projects/cmoc-prod/locations/us/repositories/codemender-cli-production/files/cm%3A${CM_CLI_VERSION}%3Acm-linux-amd64.zip:download?alt=media" \
     && echo "${CM_CLI_SHA256}  cm-linux-amd64.zip" | sha256sum -c - \
     && unzip cm-linux-amd64.zip \
