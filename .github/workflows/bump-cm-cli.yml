@@ -1,0 +1,114 @@
+name: Check CodeMender CLI Updates
+
+# Weekly checksum-verified updater for Dockerfile's pinned CodeMender CLI (CM_CLI_VERSION /
+# CM_CLI_SHA256). Verifies `cm:stable` against the exact version-pinned archive in Artifact
+# Registry and opens a pull request instead of tracking a moving tag at image build time.
+
+on:
+  schedule:
+    - cron: '0 14 * * 1' # Mondays 14:00 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Check for a newer cm CLI version without creating a branch or PR'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: bump-cm-cli
+  cancel-in-progress: false
+
+jobs:
+  bump-cm-cli:
+    name: Check & Open cm CLI Bump PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check cmoc-prod stable channel and update Dockerfile pin
+        id: bump
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          if [ "${DRY_RUN}" = "true" ]; then
+            python3 scripts/bump_cm_cli.py --dockerfile Dockerfile --dry-run --github-output "${GITHUB_OUTPUT}"
+          else
+            python3 scripts/bump_cm_cli.py --dockerfile Dockerfile --write --github-output "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Validate Dockerfile checksum tests
+        if: steps.bump.outputs.changed == 'true' && inputs.dry_run != true
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+            backend/tests/test_dockerfile.py \
+            backend/tests/test_bump_cm_cli.py -v
+
+      - name: Push branch and open pull request
+        if: steps.bump.outputs.changed == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          CURRENT_VERSION: ${{ steps.bump.outputs.current_version }}
+          LATEST_VERSION: ${{ steps.bump.outputs.latest_version }}
+          LATEST_SHA256: ${{ steps.bump.outputs.latest_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${LATEST_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid LATEST_VERSION: ${LATEST_VERSION}" >&2
+            exit 1
+          fi
+          if ! [[ "${LATEST_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid LATEST_SHA256: ${LATEST_SHA256}" >&2
+            exit 1
+          fi
+
+          BRANCH="chore/bump-cm-cli-${LATEST_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git add Dockerfile
+          git commit -m "chore(cli): bump pinned CodeMender CLI to ${LATEST_VERSION}" \
+            -m "Verified SHA-256: ${LATEST_SHA256} (matches cm:stable byte-for-byte)."
+
+          AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+
+          OWNER="${REPO%%/*}"
+          EXISTING="$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:${BRANCH}" --jq '.[0].html_url // empty')"
+          if [ -n "${EXISTING}" ]; then
+            echo "Updated existing PR: ${EXISTING}"
+            exit 0
+          fi
+
+          PR_BODY="$(cat <<EOF
+          ## Summary
+          Bumps the pinned CodeMender CLI in \`Dockerfile\` from **\`${CURRENT_VERSION}\`** to **\`${LATEST_VERSION}\`**.
+
+          - **Pinned version:** \`${LATEST_VERSION}\`
+          - **Verified SHA-256:** \`${LATEST_SHA256}\` (cross-checked byte-for-byte against \`cm:stable\`)
+          - **Validation:** \`backend/tests/test_dockerfile.py\` and \`backend/tests/test_bump_cm_cli.py\` passed.
+
+          > Review release compatibility and run \`./scripts/check.sh\` / \`scripts/release.sh\` before promoting to production.
+          EOF
+          )"
+
+          if ! gh api -X POST "repos/${REPO}/pulls" \
+            -f title="chore(cli): bump CodeMender CLI to ${LATEST_VERSION}" \
+            -f head="${BRANCH}" \
+            -f base="${BASE_BRANCH}" \
+            -f body="${PR_BODY}" >/dev/null; then
+            echo "::warning::Pushed branch ${BRANCH}, but GITHUB_TOKEN could not open a PR. Enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General, or open the PR manually."
+            exit 1
+          fi
