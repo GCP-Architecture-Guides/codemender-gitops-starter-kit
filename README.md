@@ -350,6 +350,9 @@ environment. `SERVICES` limits a release to some services.
 
 - [`docs/LARGE_REPO_ARCHITECTURE.md`](docs/LARGE_REPO_ARCHITECTURE.md): scale tiers, partial-clone
   manifest prefetching, GCS profile caching, model selection benchmarks, and live monorepo telemetry.
+- [`docs/JAVA_MAVEN_MONOREPO_GUIDE.md`](docs/JAVA_MAVEN_MONOREPO_GUIDE.md): multi-module Maven/Gradle
+  profiling, `<parent>` / `.mvn` sparse-checkout rules, case-sensitive JVM test pruning, and offline
+  `.m2` / JVM heap guidance.
 - [`docs/FINDING_DEDUPLICATION_ARCHITECTURE.md`](docs/FINDING_DEDUPLICATION_ARCHITECTURE.md):
   exact-fingerprint PR-gate matching vs. multi-signal cross-shard baseline deduplication.
 - [`templates/github-workflows/README.md`](templates/github-workflows/README.md): SHA-pinned

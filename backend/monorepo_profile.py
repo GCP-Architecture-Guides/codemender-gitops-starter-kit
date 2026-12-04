@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -36,15 +37,17 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MONOREPO_FILE_THRESHOLD = 10000
 PROD_EXTENSIONS = frozenset({
     ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
-    ".go", ".py", ".java", ".kt", ".rs",
+    ".go", ".py", ".java", ".kt", ".groovy", ".jsp", ".rs",
     ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
     ".rb", ".php", ".cs", ".sh", ".tf",
 })
 EXCLUDED_DIRS = frozenset({
     "node_modules", "vendor", "third_party", "dist", "build", "target", "out",
     "coverage", "__pycache__", ".venv", "venv", ".git", ".codemender", ".exploit",
-    ".github", "test", "tests", "__tests__", "__mocks__", "testing",
+    ".github", ".gradle", "test", "tests", "__tests__", "__mocks__", "testing",
     "testsuite", "testsuites", "test_suites", "test_utils", "scout", "qa",
+    "integration-test", "integration-tests", "integrationtest",
+    "generated-sources", "generated-test-sources",
     "fixtures", "test_fixtures", "cypress", "playwright",
     "docs", "doc", "examples", "benchmarks", "storybook",
 })
@@ -56,6 +59,12 @@ EXCLUDED_SUFFIXES = (
     ".mock.ts", ".mock.js",
     ".min.js", ".bundle.js", ".d.ts", ".snap", ".map", ".lock",
     "_test.go", "_test.py",
+)
+# Case-sensitive JVM test suffixes so classes like Audit.java, Submit.java, or Latest.java stay included.
+CASE_SENSITIVE_EXCLUDED_SUFFIXES = (
+    "Test.java", "Tests.java", "TestCase.java", "IT.java", "ITCase.java",
+    "Test.kt", "Tests.kt", "Spec.kt",
+    "Test.groovy", "Spec.groovy",
 )
 _MANIFEST_NAMES = (
     "package.json",
@@ -76,7 +85,21 @@ _MANIFEST_NAMES = (
     "build.gradle.kts",
     "settings.gradle",
     "settings.gradle.kts",
+    "gradle.properties",
+    "libs.versions.toml",
+    "build.xml",
     "Cargo.toml",
+)
+_JVM_SCRIPTING_SIGNATURES = (
+    ("rhino", "Mozilla Rhino"),
+    ("commons-jelly", "Apache Commons Jelly"),
+    ("commons-jexl", "Apache Commons JEXL"),
+    ("spring-expression", "Spring Expression (SpEL)"),
+    ("groovy", "Apache Groovy"),
+    ("ognl", "OGNL"),
+    ("freemarker", "FreeMarker"),
+    ("velocity", "Apache Velocity"),
+    ("nashorn", "Nashorn"),
 )
 _WORKSPACE_PROFILE_DIRS: dict[str, str] = {}
 
@@ -221,9 +244,9 @@ def render_cm_config_yaml(default_model: str = "gemini-4-hydrogen") -> str:
         f'model: "{safe_model}"\n\n'
         "scan:\n"
         "  extensions:\n"
-        '    include: [".py", ".java", ".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".c", ".cc", ".cpp", ".h", ".rb", ".php", ".sh", ".tf"]\n'
+        '    include: [".py", ".java", ".kt", ".groovy", ".jsp", ".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".c", ".cc", ".cpp", ".h", ".rb", ".php", ".sh", ".tf"]\n'
         '    exclude: [".min.js", ".generated.go", ".pb.go", ".d.ts", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"]\n'
-        '  exclude_dirs: ["node_modules", ".git", "dist", "build", "coverage", "__pycache__", ".venv", "venv", "target", "vendor", "testsuite", "testsuites"]\n'
+        '  exclude_dirs: ["node_modules", ".git", ".gradle", "dist", "build", "coverage", "__pycache__", ".venv", "venv", "target", "vendor", "testsuite", "testsuites", "integration-test", "integration-tests", "generated-sources", "generated-test-sources"]\n'
         "  max_file_size_kb: 500\n"
         "  incremental: true\n\n"
         "output:\n"
@@ -543,7 +566,10 @@ def is_pruned_production_file(rel_path: str) -> bool:
     for seg in parts[:-1]:
         if seg.lower() in EXCLUDED_DIRS:
             return False
-    base = parts[-1].lower()
+    orig_base = parts[-1]
+    if any(orig_base.endswith(sfx) for sfx in CASE_SENSITIVE_EXCLUDED_SUFFIXES):
+        return False
+    base = orig_base.lower()
     if any(base.endswith(sfx) for sfx in EXCLUDED_SUFFIXES):
         return False
     _, ext = os.path.splitext(base)
@@ -737,28 +763,156 @@ def _resolve_package_entrypoint(pkg_dir: str, all_files_set: set[str], candidate
     return ""
 
 
-def _parse_pom_artifact_and_deps(raw_xml: str) -> tuple[str, list[str]]:
+def _xml_local_tag(elem) -> str:
+    return elem.tag.rsplit("}", 1)[-1] if isinstance(elem.tag, str) else ""
+
+
+def _resolve_pom_props(value: str, props: dict[str, str]) -> str:
+    resolved = (value or "").strip()
+    if not resolved or "${" not in resolved:
+        return resolved
+    for _ in range(3):
+        updated = re.sub(
+            r"\$\{([A-Za-z0-9_.-]+)\}",
+            lambda m: props.get(m.group(1), m.group(0)),
+            resolved,
+        )
+        if updated == resolved:
+            break
+        resolved = updated
+    return resolved
+
+
+def _detect_jvm_scripting_tokens(text: str) -> list[str]:
+    low = (text or "").lower()
+    return [label for needle, label in _JVM_SCRIPTING_SIGNATURES if needle in low]
+
+
+def _parse_pom_metadata(raw_xml: str) -> dict:
+    """Parses Maven `pom.xml` coordinates, parent relativePath, properties, modules, and deps."""
+    empty = {
+        "group_id": "",
+        "artifact_id": "",
+        "packaging": "jar",
+        "parent": None,
+        "modules": [],
+        "dependencies": [],
+        "scripting_engines": [],
+    }
     try:
         root = ET.fromstring(raw_xml)
     except Exception:
-        return "", []
+        return empty
+
+    group_id = ""
     artifact_id = ""
-    deps: list[str] = []
+    packaging = "jar"
+    parent_info: dict | None = None
+    props: dict[str, str] = {}
+    modules: list[str] = []
+    raw_dep_nodes: list = []
+
     for child in root:
-        cname = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
-        if cname == "artifactId" and child.text:
+        cname = _xml_local_tag(child)
+        if cname == "groupId" and child.text:
+            group_id = child.text.strip()
+        elif cname == "artifactId" and child.text:
             artifact_id = child.text.strip()
+        elif cname == "packaging" and child.text:
+            packaging = child.text.strip() or "jar"
+        elif cname == "parent":
+            p_gid = ""
+            p_aid = ""
+            rel_path = "../pom.xml"
+            has_rel_tag = False
+            for pchild in child:
+                pname = _xml_local_tag(pchild)
+                if pname == "groupId" and pchild.text:
+                    p_gid = pchild.text.strip()
+                elif pname == "artifactId" and pchild.text:
+                    p_aid = pchild.text.strip()
+                elif pname == "relativePath":
+                    has_rel_tag = True
+                    rel_path = (pchild.text or "").strip()
+            if p_gid or p_aid or has_rel_tag:
+                parent_info = {
+                    "group_id": p_gid,
+                    "artifact_id": p_aid,
+                    "relative_path": rel_path,
+                    "has_relative_path_tag": has_rel_tag,
+                }
+        elif cname == "properties":
+            for prop in child:
+                key = _xml_local_tag(prop)
+                if key and prop.text is not None:
+                    props[key] = prop.text.strip()
+        elif cname == "modules":
+            for mod in child:
+                if _xml_local_tag(mod) == "module" and mod.text and mod.text.strip():
+                    modules.append(mod.text.strip())
         elif cname == "dependencies":
-            for dep in child:
-                if (dep.tag.rsplit("}", 1)[-1] if isinstance(dep.tag, str) else "") != "dependency":
+            raw_dep_nodes.extend(dep for dep in child if _xml_local_tag(dep) == "dependency")
+        elif cname == "dependencyManagement":
+            for dm_child in child:
+                if _xml_local_tag(dm_child) != "dependencies":
                     continue
-                for dchild in dep:
-                    if (dchild.tag.rsplit("}", 1)[-1] if isinstance(dchild.tag, str) else "") == "artifactId" and dchild.text:
-                        val = dchild.text.strip()
-                        if val and "${" not in val:
-                            deps.append(val)
-                        break
-    return artifact_id, deps
+                for dep in dm_child:
+                    if _xml_local_tag(dep) != "dependency":
+                        continue
+                    dtype = ""
+                    dscope = ""
+                    for dchild in dep:
+                        dn = _xml_local_tag(dchild)
+                        if dn == "type" and dchild.text:
+                            dtype = dchild.text.strip().lower()
+                        elif dn == "scope" and dchild.text:
+                            dscope = dchild.text.strip().lower()
+                    if dtype == "pom" and dscope == "import":
+                        raw_dep_nodes.append(dep)
+
+    parent_gid = (parent_info or {}).get("group_id", "")
+    effective_gid = group_id or parent_gid
+    if effective_gid:
+        props.setdefault("project.groupId", effective_gid)
+        props.setdefault("pom.groupId", effective_gid)
+    if parent_gid:
+        props.setdefault("project.parent.groupId", parent_gid)
+    if artifact_id:
+        props.setdefault("project.artifactId", artifact_id)
+
+    deps: list[tuple[str, str]] = []
+    scripting: set[str] = set()
+    for dep in raw_dep_nodes:
+        d_gid = ""
+        d_aid = ""
+        for dchild in dep:
+            dn = _xml_local_tag(dchild)
+            if dn == "groupId" and dchild.text:
+                d_gid = _resolve_pom_props(dchild.text, props)
+            elif dn == "artifactId" and dchild.text:
+                d_aid = _resolve_pom_props(dchild.text, props)
+        if not d_aid or "${" in d_aid:
+            continue
+        if "${" in d_gid:
+            d_gid = ""
+        deps.append((d_gid, d_aid))
+        scripting.update(_detect_jvm_scripting_tokens(f"{d_gid}:{d_aid}"))
+
+    return {
+        "group_id": _resolve_pom_props(effective_gid, props),
+        "artifact_id": _resolve_pom_props(artifact_id, props),
+        "packaging": packaging,
+        "parent": parent_info,
+        "modules": modules,
+        "dependencies": deps,
+        "scripting_engines": sorted(scripting),
+    }
+
+
+def _parse_pom_artifact_and_deps(raw_xml: str) -> tuple[str, list[str]]:
+    """Backwards-compatible wrapper returning `(artifact_id, [dep_artifact_ids])`."""
+    meta = _parse_pom_metadata(raw_xml)
+    return meta["artifact_id"], [aid for _, aid in meta["dependencies"]]
 
 
 def _extract_gradle_includes(raw_text: str) -> list[str]:
@@ -800,9 +954,15 @@ def extract_workspace_metadata(
     python_roots: set[str] = set()
     go_modules: dict[str, str] = {}
     java_modules: dict[str, str] = {}
+    java_coordinates: dict[str, str] = {}
+    java_artifact_dirs: dict[str, list[str]] = {}
+    java_parents: dict[str, str] = {}
+    maven_build_roots: set[str] = set()
+    jvm_scripting_engines: set[str] = set()
     raw_js_deps: dict[str, set[str]] = {}
     raw_kbn_deps: dict[str, set[str]] = {}
-    raw_pom_deps: dict[str, list[str]] = {}
+    raw_pom_deps: dict[str, list[tuple[str, str]]] = {}
+    raw_pom_parents: dict[str, dict] = {}
     raw_gradle_deps: dict[str, list[str]] = {}
     gradle_modules: set[str] = set()
 
@@ -919,21 +1079,37 @@ def extract_workspace_metadata(
             if m:
                 go_modules[m.group(1).strip()] = pkg_dir or "."
         elif base == "pom.xml":
-            art_id, pdeps = _parse_pom_artifact_and_deps(raw)
+            pmeta = _parse_pom_metadata(raw)
+            gid = pmeta["group_id"]
+            art_id = pmeta["artifact_id"]
+            mod_dir = pkg_dir or "."
+            if pmeta["modules"] or mod_dir == ".":
+                maven_build_roots.add(mod_dir)
             if art_id and pkg_dir:
                 java_modules.setdefault(art_id, pkg_dir)
+                java_artifact_dirs.setdefault(art_id, []).append(pkg_dir)
                 package_roots.setdefault(f"maven:{art_id}", pkg_dir)
-            if pkg_dir and pdeps:
-                raw_pom_deps[pkg_dir] = pdeps
+            if gid and art_id:
+                coord = f"{gid}:{art_id}"
+                java_coordinates.setdefault(coord, mod_dir)
+                if pkg_dir:
+                    package_roots.setdefault(f"maven:{coord}", pkg_dir)
+            if pkg_dir and pmeta["dependencies"]:
+                raw_pom_deps[pkg_dir] = pmeta["dependencies"]
+            if pkg_dir and pmeta["parent"]:
+                raw_pom_parents[pkg_dir] = pmeta["parent"]
+            jvm_scripting_engines.update(pmeta["scripting_engines"])
         elif base in ("settings.gradle", "settings.gradle.kts"):
             for mod_rel in _extract_gradle_includes(raw):
                 full_mod = f"{pkg_dir}/{mod_rel}".strip("/") if pkg_dir else mod_rel
                 gradle_modules.add(full_mod)
                 java_modules.setdefault(f":{mod_rel.replace('/', ':')}", full_mod)
-        elif base in ("build.gradle", "build.gradle.kts") and pkg_dir:
-            gdeps = _extract_gradle_project_deps(raw)
-            if gdeps:
-                raw_gradle_deps[pkg_dir] = gdeps
+        elif base in ("build.gradle", "build.gradle.kts"):
+            jvm_scripting_engines.update(_detect_jvm_scripting_tokens(raw))
+            if pkg_dir:
+                gdeps = _extract_gradle_project_deps(raw)
+                if gdeps:
+                    raw_gradle_deps[pkg_dir] = gdeps
 
     package_deps_sets: dict[str, set[str]] = {}
 
@@ -951,9 +1127,44 @@ def extract_workspace_metadata(
                 if dep_dir:
                     _add_dep(src_dir, dep_dir)
                     break
-    for src_dir, art_ids in raw_pom_deps.items():
-        for art_id in art_ids:
-            _add_dep(src_dir, java_modules.get(art_id, ""))
+    for src_dir, dep_coords in raw_pom_deps.items():
+        for d_gid, d_aid in dep_coords:
+            dep_dir = ""
+            if d_gid:
+                dep_dir = java_coordinates.get(f"{d_gid}:{d_aid}", "")
+            if not dep_dir:
+                candidates = java_artifact_dirs.get(d_aid) or []
+                if len(candidates) == 1:
+                    dep_dir = candidates[0]
+                elif candidates and not d_gid:
+                    dep_dir = java_modules.get(d_aid, "")
+            _add_dep(src_dir, dep_dir)
+
+    for src_dir, pinfo in raw_pom_parents.items():
+        parent_dir = ""
+        rel_path = (pinfo.get("relative_path") or "").strip().replace("\\", "/")
+        if rel_path:
+            joined = posixpath.normpath(posixpath.join(src_dir, rel_path))
+            if not joined.startswith(".."):
+                if joined == "pom.xml" or joined == ".":
+                    if "pom.xml" in all_files_set:
+                        parent_dir = "."
+                elif joined.endswith("/pom.xml") and joined in all_files_set:
+                    parent_dir = posixpath.dirname(joined)
+                elif f"{joined}/pom.xml" in all_files_set:
+                    parent_dir = joined
+        if not parent_dir and pinfo.get("group_id") and pinfo.get("artifact_id"):
+            parent_dir = java_coordinates.get(f"{pinfo['group_id']}:{pinfo['artifact_id']}", "")
+        if not parent_dir and pinfo.get("artifact_id"):
+            cands = java_artifact_dirs.get(pinfo["artifact_id"]) or []
+            if len(cands) == 1:
+                parent_dir = cands[0]
+        if parent_dir:
+            java_parents[src_dir] = parent_dir
+            # Add non-ancestor sibling parent POM directories (e.g. ../parent-pom) to sparse deps.
+            if parent_dir != "." and not src_dir.startswith(parent_dir.rstrip("/") + "/"):
+                _add_dep(src_dir, parent_dir)
+
     for src_dir, g_rels in raw_gradle_deps.items():
         for g_rel in g_rels:
             if g_rel in gradle_modules or any(
@@ -968,6 +1179,10 @@ def extract_workspace_metadata(
         "python_roots": sorted(python_roots),
         "go_modules": dict(sorted(go_modules.items())),
         "java_modules": dict(sorted(java_modules.items())),
+        "java_coordinates": dict(sorted(java_coordinates.items())),
+        "java_parents": dict(sorted(java_parents.items())),
+        "maven_build_roots": sorted(maven_build_roots),
+        "jvm_scripting_engines": sorted(jvm_scripting_engines),
     }
 
 
@@ -979,6 +1194,10 @@ def _build_neutral_context(
     scale_tier: str = "standard",
     node_alias_count: int = 0,
     python_roots: list[str] | None = None,
+    java_module_count: int = 0,
+    maven_build_roots: list[str] | None = None,
+    jvm_scripting_engines: list[str] | None = None,
+    profile_dir: str | None = None,
 ) -> str:
     parts = [
         f"Repository scale: {file_count} files (tier={scale_tier}, {'monorepo' if is_monorepo else 'standard'}).",
@@ -996,6 +1215,21 @@ def _build_neutral_context(
         parts.append(
             f"Node 24 TS loader is pre-staged at {loader_path}{alias_note}; run standalone TypeScript targets with "
             f"`node --import={loader_path}` (and `CM_AUTO_STUB_MISSING=1` if third-party packages are absent)."
+        )
+    if java_module_count > 0 or any(lang in languages for lang in ("java", "kotlin")):
+        mod_map_hint = f" (see {profile_dir}/module-map.json)" if profile_dir and java_module_count else ""
+        root_hint = ""
+        if maven_build_roots:
+            root_hint = f" Reactor roots: {', '.join(maven_build_roots[:4])}."
+        parts.append(
+            f"Java/JVM workspace detected ({java_module_count} mapped Maven/Gradle modules{mod_map_hint}).{root_hint} "
+            "Prefer scoped module compilation (`mvn -B -nsu -pl <module> -am test-compile -DskipTests`) "
+            "or direct `javac` when offline without a populated ~/.m2 repository; avoid repo-wide `mvn install`."
+        )
+    if jvm_scripting_engines:
+        parts.append(
+            f"Embedded JVM scripting/template libraries declared ({', '.join(jvm_scripting_engines[:6])}); "
+            "treat server-side scripts/templates as JVM-hosted rather than assuming Node.js/V8."
         )
     if python_roots:
         parts.append(f"Python source roots detected: {', '.join(python_roots[:8])}.")
@@ -1044,6 +1278,8 @@ def profile_workspace(
         node_alias_count = int(meta.get("node_alias_count", 0))
         java_module_count = int(meta.get("java_module_count", 0))
         package_deps_count = int(meta.get("package_deps_count", 0))
+        maven_build_roots = list(meta.get("maven_build_roots") or [])
+        jvm_scripting_engines = list(meta.get("jvm_scripting_engines") or [])
     else:
         languages = _detect_languages(ws) if ws.is_dir() else []
         workspace_meta = extract_workspace_metadata(workspace_path, entries=entries) if ws.is_dir() else {}
@@ -1051,6 +1287,8 @@ def profile_workspace(
         node_alias_count = len(workspace_meta.get("node_aliases") or {})
         java_module_count = len(workspace_meta.get("java_modules") or {})
         package_deps_count = len(workspace_meta.get("package_deps") or {})
+        maven_build_roots = list(workspace_meta.get("maven_build_roots") or [])
+        jvm_scripting_engines = list(workspace_meta.get("jvm_scripting_engines") or [])
 
         loader_path: str | None = None
         if any(lang in languages for lang in ("typescript", "javascript")) or node_alias_count > 0:
@@ -1066,6 +1304,10 @@ def profile_workspace(
             scale_tier=scale_info["scale_tier"],
             node_alias_count=node_alias_count,
             python_roots=workspace_meta.get("python_roots") or [],
+            java_module_count=java_module_count,
+            maven_build_roots=workspace_meta.get("maven_build_roots") or [],
+            jvm_scripting_engines=workspace_meta.get("jvm_scripting_engines") or [],
+            profile_dir=str(profile_dir),
         )
         meta = {
             "repo_name": repo_name,
@@ -1081,6 +1323,8 @@ def profile_workspace(
             "node_alias_count": node_alias_count,
             "java_module_count": java_module_count,
             "package_deps_count": package_deps_count,
+            "maven_build_roots": maven_build_roots,
+            "jvm_scripting_engines": jvm_scripting_engines,
         }
         meta_file.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
         context_file.write_text(context_summary + "\n", encoding="utf-8")
@@ -1107,6 +1351,8 @@ def profile_workspace(
         "node_alias_count": node_alias_count,
         "java_module_count": java_module_count,
         "package_deps_count": package_deps_count,
+        "maven_build_roots": maven_build_roots,
+        "jvm_scripting_engines": jvm_scripting_engines,
     }
 
 
@@ -1199,14 +1445,42 @@ def compute_sparse_paths(
         "build.gradle.kts",
         "Cargo.toml",
     )
+    cleaned_targets = []
+    for rel in target_files or ():
+        clean = (rel or "").strip().replace("\\", "/")
+        while clean.startswith("./"):
+            clean = clean[2:]
+        clean = clean.strip("/")
+        if clean and clean != ".":
+            cleaned_targets.append(clean)
+
+    git_tree_targets: set[str] = set()
+    off_disk = [c for c in cleaned_targets if not (ws / c).exists()]
+    if off_disk and (ws / ".git").exists():
+        try:
+            for i in range(0, len(off_disk), 200):
+                res = subprocess.run(
+                    ["git", "ls-tree", "-z", "HEAD", "--", *off_disk[i : i + 200]],
+                    cwd=ws,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout:
+                    for obj_type, _, rel_path in _parse_ls_tree_z(res.stdout):
+                        if obj_type == "tree":
+                            git_tree_targets.add(rel_path.strip("/"))
+        except Exception:
+            pass
+
     dirs: set[str] = set()
     pkg_roots_found: list[str] = []
     unresolved_parents: list[Path] = []
-    for rel in target_files or ():
-        clean = (rel or "").strip().lstrip("./")
-        if not clean:
-            continue
-        parent = Path(clean).parent
+    for clean in cleaned_targets:
+        if (ws / clean).is_dir() or clean in git_tree_targets:
+            parent = Path(clean)
+        else:
+            parent = Path(clean).parent
         if parent == Path("."):
             continue
         dirs.add(parent.as_posix())
@@ -1257,5 +1531,77 @@ def compute_sparse_paths(
                 dirs.add(dep_clean)
                 added += 1
                 if added >= max_extra_dirs:
-                    return sorted(dirs)
+                    break
+            if added >= max_extra_dirs:
+                break
+
+    # Include Maven (.mvn) or Gradle (gradle) wrapper/config dirs when present in the repo.
+    jvm_wrapper_candidates: list[str] = []
+    if pkg_roots_found:
+        has_maven = any((ws / r / "pom.xml").is_file() for r in pkg_roots_found)
+        has_gradle = any(
+            (ws / r / g).is_file() for r in pkg_roots_found for g in ("build.gradle", "build.gradle.kts")
+        )
+        if not has_maven and not has_gradle and (ws / ".git").exists():
+            probe = []
+            for r in pkg_roots_found:
+                probe.extend([f"{r}/pom.xml", f"{r}/build.gradle", f"{r}/build.gradle.kts"])
+            tracked_markers = _git_existing_paths(ws, probe)
+            has_maven = any(p.endswith("/pom.xml") for p in tracked_markers)
+            has_gradle = any(p.endswith(("/build.gradle", "/build.gradle.kts")) for p in tracked_markers)
+        if has_maven:
+            jvm_wrapper_candidates.append(".mvn")
+        if has_gradle:
+            jvm_wrapper_candidates.append("gradle")
+    if jvm_wrapper_candidates:
+        tracked_wrappers = _git_existing_paths(ws, jvm_wrapper_candidates) if (ws / ".git").exists() else set()
+        for wdir in jvm_wrapper_candidates:
+            if wdir in tracked_wrappers or (ws / wdir).is_dir():
+                dirs.add(wdir)
+
     return sorted(dirs)
+
+
+def compute_maven_gradle_ancestor_files(workspace_path: str, target_paths: list[str]) -> list[str]:
+    """Returns anchored `--no-cone` sparse patterns for root/ancestor POMs, Gradle files, and wrappers.
+
+    Git cone mode materializes direct files in ancestor directories automatically, whereas
+    `--no-cone` mode omits root and intermediate `pom.xml` / `settings.gradle` files unless
+    explicitly listed. Only files tracked in `HEAD` (or present on disk) are returned.
+    """
+    ws = Path(workspace_path)
+    root_files = (
+        "pom.xml", "mvnw", "mvnw.cmd",
+        "settings.gradle", "settings.gradle.kts",
+        "build.gradle", "build.gradle.kts",
+        "gradle.properties", "gradlew", "gradlew.bat",
+        "build.xml",
+    )
+    ancestor_files = (
+        "pom.xml", "build.gradle", "build.gradle.kts",
+        "settings.gradle", "settings.gradle.kts",
+    )
+    candidates: set[str] = set(root_files)
+    for raw in target_paths or ():
+        clean = (raw or "").strip().replace("\\", "/").strip("/")
+        if not clean or clean == ".":
+            continue
+        cur = Path(clean)
+        while cur != Path("."):
+            cpos = cur.as_posix()
+            for fname in ancestor_files:
+                candidates.add(f"{cpos}/{fname}")
+            cur = cur.parent
+
+    dir_candidates = [".mvn", "gradle"]
+    if (ws / ".git").exists():
+        present_files = _git_existing_paths(ws, sorted(candidates))
+        present_dirs = _git_existing_paths(ws, dir_candidates)
+    else:
+        present_files = {c for c in candidates if (ws / c).is_file()}
+        present_dirs = {d for d in dir_candidates if (ws / d).is_dir()}
+
+    patterns = [f"/{p}" for p in sorted(present_files)]
+    for wdir in sorted(present_dirs):
+        patterns.append(f"/{wdir}/**")
+    return patterns

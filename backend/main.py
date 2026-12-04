@@ -1078,7 +1078,8 @@ async def _process_pr_scan_event(payload: dict, run_id: str = None):
 
         supported_exts = {
             ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-            ".py", ".go", ".java", ".cpp", ".c", ".rb", ".php", ".sh", ".tf",
+            ".py", ".go", ".java", ".kt", ".groovy", ".jsp",
+            ".cpp", ".c", ".rb", ".php", ".sh", ".tf",
         }
         skip_prefixes = get_scan_skip_prefixes()
         target_files = []

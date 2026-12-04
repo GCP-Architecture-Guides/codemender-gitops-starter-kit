@@ -51,11 +51,26 @@ HIGH_RISK_TOKENS: dict[str, int] = {
     "security": 5,
     "acl": 5,
     "rbac": 5,
+    "privilege": 5,
+    "impersonate": 6,
+    "tenant": 4,
+    "sandbox": 5,
     "crypto": 4,
     "secret": 4,
     "route": 5,
     "routes": 5,
     "router": 5,
+    "endpoint": 5,
+    "endpoints": 5,
+    "resource": 3,
+    "rest": 4,
+    "soap": 5,
+    "jaxrs": 5,
+    "servlet": 6,
+    "servlets": 6,
+    "filter": 4,
+    "interceptor": 5,
+    "processor": 5,
     "api": 4,
     "http": 5,
     "graphql": 5,
@@ -69,13 +84,19 @@ HIGH_RISK_TOKENS: dict[str, int] = {
     "webhooks": 6,
     "connector": 6,
     "connectors": 6,
+    "spoke": 5,
+    "spokes": 5,
     "action": 3,
     "actions": 3,
+    "scheduler": 4,
     "proxy": 6,
     "ssrf": 6,
     "fetch": 4,
     "download": 6,
     "upload": 6,
+    "multipart": 5,
+    "attachment": 5,
+    "attachments": 5,
     "import": 5,
     "export": 3,
     "archive": 6,
@@ -90,11 +111,31 @@ HIGH_RISK_TOKENS: dict[str, int] = {
     "ingest": 4,
     "parser": 5,
     "deserialize": 6,
+    "jaxb": 5,
+    "jackson": 4,
+    "xstream": 6,
     "xml": 5,
+    "xslt": 6,
+    "xpath": 6,
     "yaml": 3,
     "template": 5,
+    "jelly": 6,
+    "velocity": 5,
+    "freemarker": 5,
     "render": 3,
     "script": 4,
+    "scripting": 5,
+    "evaluator": 6,
+    "expression": 5,
+    "rhino": 6,
+    "groovy": 5,
+    "ognl": 6,
+    "spel": 6,
+    "reflection": 5,
+    "classloader": 6,
+    "jndi": 6,
+    "ldap": 6,
+    "jdbc": 5,
     "eval": 6,
     "exec": 6,
     "shell": 6,
@@ -246,7 +287,16 @@ def score_component_attack_surface(
     server_files = 0
     for fp in prod_files:
         low_fp = fp.lower()
-        if "/server/" in low_fp or low_fp.startswith("server/"):
+        if (
+            "/server/" in low_fp
+            or low_fp.startswith("server/")
+            or "/src/main/java/" in low_fp
+            or low_fp.startswith("src/main/java/")
+            or "/src/main/kotlin/" in low_fp
+            or low_fp.startswith("src/main/kotlin/")
+            or "/src/main/groovy/" in low_fp
+            or low_fp.startswith("src/main/groovy/")
+        ):
             server_files += 1
         base = os.path.splitext(os.path.basename(low_fp))[0]
         ftoks = [t for t in re.split(r"[_\-.]+", base) if t]

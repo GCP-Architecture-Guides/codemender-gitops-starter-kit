@@ -100,6 +100,10 @@ RUN curl -fsSL -o cm-linux-amd64.zip "https://artifactregistry.googleapis.com/do
 # on ephemeral Cloud Run services (overridable via --keep-cm-sandbox or CM_DISABLE_SANDBOX=false),
 # and backend/cm_tools.py forwards the variable via its allowlist.
 
+# Bound per-JVM Maven heap so concurrent parallel /verify worktrees stay within container RAM.
+ENV MAVEN_OPTS="-Xmx2g -XX:+UseG1GC"
+RUN mkdir -p /home/codemender/.m2
+
 # 9080, not 8080: cm verification starts sample apps on common ports such as Spring's 8080.
 EXPOSE 9080
 ENV HOME=/home/codemender
