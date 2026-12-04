@@ -175,7 +175,7 @@ def render_cm_config_yaml(default_model: str = "gemini-4-hydrogen") -> str:
         "  confirm_writes: false\n\n"
         "execution:\n"
         "  interactive_mode: false\n"
-        "  stall_detection: on\n\n"
+        "  stall_detection: true\n\n"
         "security:\n"
         "  trust_repo_instructions: false\n"
     )
@@ -238,11 +238,93 @@ def _collect_manifest_paths(ws: Path) -> list[Path]:
     return sorted(found, key=lambda p: p.relative_to(ws).as_posix())
 
 
+def _parse_ls_tree_z(raw: bytes) -> list[tuple[str, str, str]]:
+    """Parses `git ls-tree -z` output into `(obj_type, sha, rel_path)` tuples."""
+    parsed: list[tuple[str, str, str]] = []
+    for entry in raw.split(b"\x00"):
+        if not entry or b"\t" not in entry:
+            continue
+        meta, path_b = entry.split(b"\t", 1)
+        parts = meta.decode("ascii", errors="ignore").split()
+        if len(parts) != 3:
+            continue
+        _, obj_type, sha = parts
+        rel = path_b.decode("utf-8", errors="surrogateescape")
+        parsed.append((obj_type, sha, rel))
+    return parsed
+
+
+def _git_manifest_shas(ws: Path) -> tuple[bool, list[tuple[str, str]], list[str]]:
+    """Reads root and depth-1 manifest blob SHAs from Git trees without fetching promisor blobs."""
+    if not (ws / ".git").exists():
+        return False, [], []
+    skip_dirs = {".git", "node_modules", ".venv", "dist", "build"}
+    manifest_set = set(_MANIFEST_NAMES)
+    try:
+        root_res = subprocess.run(
+            ["git", "ls-tree", "-z", "HEAD"],
+            cwd=ws,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if root_res.returncode != 0:
+            return False, [], []
+        root_entries = _parse_ls_tree_z(root_res.stdout)
+        manifests: list[tuple[str, str]] = []
+        top_dirs: list[str] = []
+        top_names: list[str] = []
+        for obj_type, sha, rel in root_entries:
+            if rel != ".git":
+                top_names.append(rel)
+            if obj_type == "blob" and rel in manifest_set:
+                manifests.append((rel, sha))
+            elif obj_type == "tree" and rel not in skip_dirs:
+                top_dirs.append(f"{rel}/")
+
+        for i in range(0, len(top_dirs), 200):
+            chunk = top_dirs[i : i + 200]
+            sub_res = subprocess.run(
+                ["git", "ls-tree", "-z", "HEAD", "--", *chunk],
+                cwd=ws,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if sub_res.returncode != 0:
+                return False, [], []
+            for obj_type, sha, rel in _parse_ls_tree_z(sub_res.stdout):
+                if obj_type == "blob" and rel.rsplit("/", 1)[-1] in manifest_set:
+                    manifests.append((rel, sha))
+        manifests.sort(key=lambda item: item[0])
+        return True, manifests, sorted(top_names)
+    except Exception as err:
+        logger.debug(f"git ls-tree manifest hash failed in {ws}: {err}")
+        return False, [], []
+
+
 def compute_profile_hash(workspace_path: str) -> str:
-    """Computes a deterministic SHA-256 prefix over sorted root and top-level manifests."""
+    """Computes a deterministic SHA-256 prefix over sorted root and top-level manifests.
+
+    In Git repositories this hashes blob SHAs from `git ls-tree HEAD` so the hash is identical
+    across full checkouts, narrowed sparse checkouts, and `--filter=blob:none --no-checkout`
+    partial clones without triggering per-blob promisor fetches.
+    """
     ws = Path(workspace_path)
     hasher = hashlib.sha256()
     if not ws.is_dir():
+        return hasher.hexdigest()[:16]
+
+    used_git, git_manifests, top_names = _git_manifest_shas(ws)
+    if used_git:
+        if git_manifests:
+            for rel, sha in git_manifests:
+                hasher.update(rel.encode("utf-8"))
+                hasher.update(b"\x00")
+                hasher.update(sha.encode("ascii"))
+                hasher.update(b"\x00")
+        else:
+            hasher.update("\n".join(top_names).encode("utf-8"))
         return hasher.hexdigest()[:16]
 
     manifests = _collect_manifest_paths(ws)
@@ -397,7 +479,8 @@ def profile_workspace(
 
     if cache_hit and meta_file.is_file() and context_file.is_file():
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        loader_path = meta.get("loader_path")
+        extracted_loader = profile_dir / "node24-ts-loader.mjs"
+        loader_path = str(extracted_loader) if extracted_loader.is_file() else meta.get("loader_path")
         context_summary = context_file.read_text(encoding="utf-8").strip()
         languages = meta.get("languages", [])
     else:
@@ -461,11 +544,38 @@ def load_workspace_profile_context(workspace_path: str, profile_root: str | None
         return ""
 
 
+def _git_existing_paths(ws: Path, candidates: list[str]) -> set[str]:
+    """Checks candidate paths against `HEAD` tree metadata without fetching promisor blobs."""
+    if not candidates or not (ws / ".git").exists():
+        return set()
+    existing: set[str] = set()
+    try:
+        for i in range(0, len(candidates), 200):
+            chunk = candidates[i : i + 200]
+            res = subprocess.run(
+                ["git", "ls-tree", "-z", "--name-only", "HEAD", "--", *chunk],
+                cwd=ws,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode != 0:
+                return set()
+            for raw_path in res.stdout.split(b"\x00"):
+                if raw_path:
+                    existing.add(raw_path.decode("utf-8", errors="surrogateescape"))
+    except Exception as err:
+        logger.debug(f"git ls-tree candidate lookup failed in {ws}: {err}")
+        return set()
+    return existing
+
+
 def compute_sparse_paths(workspace_path: str, target_files: list[str]) -> list[str]:
     """Derives unique cone-mode directories containing target files and their nearest package roots."""
     ws = Path(workspace_path)
     pkg_markers = ("package.json", "pyproject.toml", "go.mod", "pom.xml", "Cargo.toml")
     dirs: set[str] = set()
+    unresolved_parents: list[Path] = []
     for rel in target_files or ():
         clean = (rel or "").strip().lstrip("./")
         if not clean:
@@ -475,11 +585,36 @@ def compute_sparse_paths(workspace_path: str, target_files: list[str]) -> list[s
             continue
         dirs.add(parent.as_posix())
         # Include nearest enclosing package root so relative imports & manifests stay checked out.
+        found_on_disk = False
         cur = parent
         while cur != Path("."):
             candidate_dir = ws / cur
             if candidate_dir.is_dir() and any((candidate_dir / m).is_file() for m in pkg_markers):
                 dirs.add(cur.as_posix())
+                found_on_disk = True
                 break
             cur = cur.parent
+        if not found_on_disk:
+            unresolved_parents.append(parent)
+
+    # On reused sparse or `--no-checkout` partial clones, target package roots may not be on disk yet.
+    if unresolved_parents and (ws / ".git").exists():
+        candidate_set: set[str] = set()
+        for parent in unresolved_parents:
+            cur = parent
+            while cur != Path("."):
+                cur_posix = cur.as_posix()
+                for m in pkg_markers:
+                    candidate_set.add(f"{cur_posix}/{m}")
+                cur = cur.parent
+        tracked = _git_existing_paths(ws, sorted(candidate_set))
+        if tracked:
+            for parent in unresolved_parents:
+                cur = parent
+                while cur != Path("."):
+                    cur_posix = cur.as_posix()
+                    if any(f"{cur_posix}/{m}" in tracked for m in pkg_markers):
+                        dirs.add(cur_posix)
+                        break
+                    cur = cur.parent
     return sorted(dirs)

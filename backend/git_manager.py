@@ -276,6 +276,28 @@ class GitWorkspace:
             logger.warning(f"Could not apply sparse-checkout ({dirs}): {err}")
             return False
 
+    async def disable_sparse_checkout(self) -> bool:
+        """Restores full working-tree checkout when reusing a previously sparse workspace."""
+        sparse_file = self.workspace_path / ".git" / "info" / "sparse-checkout"
+        if not sparse_file.is_file():
+            return False
+        try:
+            enabled, _ = await self._run_command(
+                ["git", "config", "--bool", "--get", "core.sparseCheckout"],
+                cwd=self.workspace_path,
+            )
+            if enabled.strip().lower() != "true":
+                return False
+        except Exception:
+            return False
+        try:
+            await self._run_command(["git", "sparse-checkout", "disable"], cwd=self.workspace_path)
+            logger.info(f"Disabled sparse-checkout in {self.workspace_path}")
+            return True
+        except Exception as err:
+            logger.warning(f"Could not disable sparse-checkout in {self.workspace_path}: {err}")
+            return False
+
     async def _head_sha(self) -> str:
         stdout, _ = await self._run_command(["git", "rev-parse", "HEAD"])
         return stdout.strip().lower()

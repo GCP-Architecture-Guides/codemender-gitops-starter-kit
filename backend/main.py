@@ -3582,6 +3582,8 @@ async def ensure_workspace(commit_sha: str, branch: str, repo_name: str = None, 
                 sparse_dirs = compute_sparse_paths(workspace_path, target_files)
                 if sparse_dirs:
                     await git_ws.apply_sparse_checkout(sparse_dirs)
+            elif not target_files and os.path.isfile(os.path.join(workspace_path, ".git", "info", "sparse-checkout")):
+                await git_ws.disable_sparse_checkout()
         except Exception as prof_err:
             logger.warning(f"Monorepo profile / sparse-checkout skipped for {commit_sha[:7]}: {prof_err}")
 

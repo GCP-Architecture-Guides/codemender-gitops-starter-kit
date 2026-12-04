@@ -42,14 +42,18 @@ import monorepo_profile  # noqa: E402
 
 class MonorepoConfigSchemaTest(unittest.TestCase):
     def test_config_and_command_policy_yaml_schemas(self):
-        cfg = yaml.safe_load(monorepo_profile.render_cm_config_yaml("gemini-4-hydrogen"))
+        raw_cfg = monorepo_profile.render_cm_config_yaml("gemini-4-hydrogen")
+        # Go yaml.v3 (YAML 1.2) rejects `on` when unmarshaling into *bool; require literal `true`.
+        self.assertIn("stall_detection: true", raw_cfg)
+        self.assertNotIn("stall_detection: on", raw_cfg)
+        cfg = yaml.safe_load(raw_cfg)
         self.assertEqual(cfg["model"], "gemini-4-hydrogen")
         self.assertIn(".tf", cfg["scan"]["extensions"]["include"])
         self.assertIn(".test.ts", cfg["scan"]["extensions"]["exclude"])
         self.assertNotIn("samples", cfg["scan"]["exclude_dirs"])
         self.assertNotIn("sample", cfg["scan"]["exclude_dirs"])
         self.assertIs(cfg["output"]["plain"], True)
-        self.assertIn(cfg["execution"]["stall_detection"], (True, "on"))
+        self.assertIs(cfg["execution"]["stall_detection"], True)
         self.assertIs(cfg["security"]["trust_repo_instructions"], False)
 
         policy = yaml.safe_load(monorepo_profile.render_command_policy_yaml())
@@ -138,6 +142,8 @@ class MonorepoProfilerAndCacheTest(unittest.TestCase):
             )
         self.assertTrue(info["cache_hit"])
         self.assertEqual(info["context_summary"], "Cached neutral context from GCS")
+        self.assertEqual(info["loader_path"], str(Path(info["profile_dir"]) / "node24-ts-loader.mjs"))
+        self.assertTrue(os.path.isfile(info["loader_path"]))
         upload_mock.assert_not_called()
 
 
@@ -169,10 +175,14 @@ class SparseCheckoutAndDeploySizingTest(unittest.TestCase):
 
             gw = GitWorkspace("sparse-test", repo="org/repo")
             gw.workspace_path = ws_dir
+            self.assertFalse(asyncio.run(gw.disable_sparse_checkout()))
             applied = asyncio.run(gw.apply_sparse_checkout(["keep"]))
             self.assertTrue(applied)
             self.assertTrue((ws_dir / "keep" / "sub" / "a.py").is_file())
             self.assertFalse((ws_dir / "other" / "b.py").exists())
+            self.assertTrue(asyncio.run(gw.disable_sparse_checkout()))
+            self.assertTrue((ws_dir / "other" / "b.py").is_file())
+            self.assertFalse(asyncio.run(gw.disable_sparse_checkout()))
 
             recorded = []
 
@@ -184,6 +194,53 @@ class SparseCheckoutAndDeploySizingTest(unittest.TestCase):
             asyncio.run(gw.clone_repo("tok", "main"))
             self.assertIn("--filter=blob:none", recorded[0])
             self.assertIn("--no-tags", recorded[0])
+
+    def test_profile_hash_and_sparse_paths_on_partial_and_reused_sparse_clones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "package.json").write_text('{"name": "root"}')
+            (src / "svc-a").mkdir()
+            (src / "svc-a" / "package.json").write_text('{"name": "svc-a"}')
+            (src / "packages" / "auth" / "src").mkdir(parents=True)
+            (src / "packages" / "auth" / "package.json").write_text('{"name": "@mono/auth"}')
+            (src / "packages" / "auth" / "src" / "login.ts").write_text("export const ok = true;\n")
+            subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=src, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=src, check=True)
+            subprocess.run(["git", "config", "uploadpack.allowFilter", "true"], cwd=src, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=src, check=True)
+
+            full_hash = monorepo_profile.compute_profile_hash(str(src))
+
+            # Partial `--filter=blob:none --no-checkout` clone hashes identically without checking out blobs.
+            partial = root / "partial"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--no-checkout", "--no-tags", f"file://{src}", str(partial)],
+                check=True,
+            )
+            self.assertEqual(monorepo_profile.compute_profile_hash(str(partial)), full_hash)
+            self.assertFalse((partial / "package.json").exists())
+            self.assertEqual(
+                monorepo_profile.compute_sparse_paths(str(partial), ["packages/auth/src/login.ts"]),
+                ["packages/auth", "packages/auth/src"],
+            )
+
+            # Reused workspace already sparse-checked-out to a different cone (`svc-a`) hashes identically
+            # and still finds `packages/auth` as the enclosing package root.
+            reused = root / "reused"
+            subprocess.run(["git", "clone", "-q", f"file://{src}", str(reused)], check=True)
+            gw = GitWorkspace("reused-test", repo="org/mono")
+            gw.workspace_path = reused
+            self.assertTrue(asyncio.run(gw.apply_sparse_checkout(["svc-a"])))
+            self.assertFalse((reused / "packages" / "auth" / "package.json").exists())
+            self.assertEqual(monorepo_profile.compute_profile_hash(str(reused)), full_hash)
+            self.assertEqual(
+                monorepo_profile.compute_sparse_paths(str(reused), ["packages/auth/src/login.ts"]),
+                ["packages/auth", "packages/auth/src"],
+            )
 
     def test_deploy_sh_sizing_defaults_and_invalid_sizing_rejected(self):
         deploy_sh = os.path.join(REPO_ROOT, "deploy.sh")

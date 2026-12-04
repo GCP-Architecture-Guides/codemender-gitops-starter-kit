@@ -62,7 +62,7 @@ SIZING="monorepo"
 DISABLE_CM_SANDBOX="true"
 FIRESTORE_LOCATION="nam5"
 
-usage() { sed -n '19,45p' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
+usage() { sed -n '19,50p' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
