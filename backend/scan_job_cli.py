@@ -125,7 +125,12 @@ def _checkout_shard_paths(
         target_paths,
         profile_root=profile_root,
     )
-    checkout_list = sorted(set(target_paths) | set(sparse_paths))
+    dir_targets = sorted(set(target_paths) | set(sparse_paths))
+    ancestor_patterns = monorepo_profile.compute_maven_gradle_ancestor_files(
+        workspace,
+        dir_targets,
+    )
+    checkout_list = sorted(set(dir_targets) | set(ancestor_patterns))
     subprocess.run(
         ["git", "sparse-checkout", "init", "--no-cone"],
         cwd=workspace,
