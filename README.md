@@ -351,6 +351,9 @@ environment. `SERVICES` limits a release to some services.
   manifest prefetching, GCS profile caching, model selection benchmarks, and live monorepo telemetry.
 - [`docs/FINDING_DEDUPLICATION_ARCHITECTURE.md`](docs/FINDING_DEDUPLICATION_ARCHITECTURE.md):
   exact-fingerprint PR-gate matching vs. multi-signal cross-shard baseline deduplication.
+- [`templates/github-workflows/README.md`](templates/github-workflows/README.md): SHA-pinned
+  GitHub Actions thin-dispatcher templates, including the 3-stage parallel baseline scan job
+  (`codemender-scan-job`, SARIF upload + GCS `summary.md`, opt-in REST GitHub Issues).
 - [`parallel_execution_flows.md`](parallel_execution_flows.md): same-commit locking, cross-commit
   concurrency, finding sharding and draft-PR superseding.
 - [`enterprise_private_gitops_vpc_architecture.md`](enterprise_private_gitops_vpc_architecture.md):

@@ -4,12 +4,24 @@
 
 set -euo pipefail
 
-# Usage: ./scripts/setup_wif.sh [PROJECT_ID] [REPO] [REGION]
-#   APPLY_CONDITION=true ./scripts/setup_wif.sh ...   also tightens an existing provider's condition
+# Usage: ./scripts/setup_wif.sh [--allow-baseline-workflow] [PROJECT_ID] [REPO] [REGION]
+#   APPLY_CONDITION=true ./scripts/setup_wif.sh ...          also tightens an existing provider's condition
+#   ALLOW_BASELINE_WORKFLOW=true ./scripts/setup_wif.sh ...  also allows main's codemender-baseline-scan.yml
+#                                                            and grants roles/run.developer on codemender-scan-job
 #   WIF_CONDITION=repo|strict (default strict): 'repo' admits only this repository; 'strict' also
 #   pins main's relay workflow (apply 'strict' only once the pull_request_target relay is on main).
-PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:?usage: setup_wif.sh PROJECT_ID OWNER/REPO [REGION]}}"
-REPO="${2:?usage: setup_wif.sh PROJECT_ID OWNER/REPO [REGION]}"
+ALLOW_BASELINE_WORKFLOW="${ALLOW_BASELINE_WORKFLOW:-false}"
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --allow-baseline-workflow) ALLOW_BASELINE_WORKFLOW="true"; shift ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+set -- ${POSITIONAL[@]+"${POSITIONAL[@]}"}
+
+PROJECT_ID="${1:-${GOOGLE_CLOUD_PROJECT:?usage: setup_wif.sh [--allow-baseline-workflow] PROJECT_ID OWNER/REPO [REGION]}}"
+REPO="${2:?usage: setup_wif.sh [--allow-baseline-workflow] PROJECT_ID OWNER/REPO [REGION]}"
 REGION="${3:-us-central1}"
 POOL_NAME="github-pool"
 PROVIDER_NAME="github-provider"
@@ -22,9 +34,16 @@ SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 # Apply this to an existing provider only after the pull_request_target workflow is on main;
 # before that, PR events run from refs/pull/N/merge and would be refused.
 WORKFLOW_REF="${REPO}/.github/workflows/codemender-wif.yml@refs/heads/main"
+BASELINE_WORKFLOW_REF="${REPO}/.github/workflows/codemender-baseline-scan.yml@refs/heads/main"
 case "${WIF_CONDITION:-strict}" in
     repo) EXPECTED_CONDITION="assertion.repository == '${REPO}'" ;;
-    strict) EXPECTED_CONDITION="assertion.repository == '${REPO}' && assertion.job_workflow_ref == '${WORKFLOW_REF}'" ;;
+    strict)
+        if [[ "${ALLOW_BASELINE_WORKFLOW}" == "true" ]]; then
+            EXPECTED_CONDITION="assertion.repository == '${REPO}' && (assertion.job_workflow_ref == '${WORKFLOW_REF}' || assertion.job_workflow_ref == '${BASELINE_WORKFLOW_REF}')"
+        else
+            EXPECTED_CONDITION="assertion.repository == '${REPO}' && assertion.job_workflow_ref == '${WORKFLOW_REF}'"
+        fi
+        ;;
     *) echo "WIF_CONDITION must be 'repo' or 'strict'" >&2; exit 2 ;;
 esac
 
@@ -108,6 +127,30 @@ gcloud run services add-iam-policy-binding codemender-webhook \
     --role="roles/run.invoker" \
     --quiet
 echo "✓ Granted run.invoker binding."
+
+if [[ "${ALLOW_BASELINE_WORKFLOW}" == "true" ]]; then
+    echo "🔐 Granting Cloud Run Job developer role on codemender-scan-job..."
+    if gcloud run jobs describe codemender-scan-job --project="${PROJECT_ID}" --region="${REGION}" &>/dev/null; then
+        gcloud run jobs add-iam-policy-binding codemender-scan-job \
+            --project="${PROJECT_ID}" \
+            --region="${REGION}" \
+            --member="serviceAccount:${SA_EMAIL}" \
+            --role="roles/run.developer" \
+            --quiet
+        echo "✓ Granted roles/run.developer on codemender-scan-job."
+    else
+        echo "⚠️  Job codemender-scan-job not found in ${REGION}; run deploy.sh first, then re-run setup_wif.sh --allow-baseline-workflow."
+    fi
+    BUCKET="${PROJECT_ID}-artifacts"
+    if gcloud storage buckets describe "gs://${BUCKET}" --project="${PROJECT_ID}" &>/dev/null; then
+        gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+            --project="${PROJECT_ID}" \
+            --member="serviceAccount:${SA_EMAIL}" \
+            --role="roles/storage.objectViewer" \
+            --quiet
+        echo "✓ Granted roles/storage.objectViewer on gs://${BUCKET}."
+    fi
+fi
 
 # 6. Authorize GitHub repository to impersonate Service Account via Workload Identity Pool
 echo "🔐 Granting Workload Identity impersonation bindings..."

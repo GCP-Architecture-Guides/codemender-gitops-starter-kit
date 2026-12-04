@@ -23,6 +23,7 @@
 #   - required APIs, the Firestore (default) database, the artifacts bucket
 #   - Secret Manager secrets GITHUB_TOKEN and GITHUB_WEBHOOK_SECRET
 #   - the Cloud Run services codemender-webhook, codemender-backend and codemender-dashboard,
+#     plus the Cloud Run job codemender-scan-job (for optional parallel baseline scans),
 #     from an image that scripts/release.sh build already produced
 #
 # Releases to existing services go through scripts/release.sh (no-traffic tag, smoke checks,
@@ -62,7 +63,7 @@ SIZING="monorepo"
 DISABLE_CM_SANDBOX="true"
 FIRESTORE_LOCATION="nam5"
 
-usage() { sed -n '19,50p' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
+usage() { sed -n '19,51p' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -210,6 +211,26 @@ create_service codemender-dashboard \
     --port=9080 --cpu=1 --memory=2Gi --concurrency=80 --min-instances=0 --max-instances=10 \
     --ingress=internal-and-cloud-load-balancing \
     --set-env-vars="${COMMON_ENV}${IAP_ENV}" \
+    --set-secrets="GITHUB_TOKEN=GITHUB_TOKEN:latest"
+
+create_job() {
+    local name="$1"
+    shift
+    if gc run jobs describe "$name" --region="$REGION" >/dev/null 2>&1; then
+        echo "Job ${name} exists; update its image separately when promoting a release."
+        return
+    fi
+    echo "Creating job ${name}..."
+    gc run jobs create "$name" \
+        --image="$IMAGE" --region="$REGION" \
+        --execution-environment=gen2 --task-timeout=7200s --max-retries=0 \
+        ${SA_FLAG[@]+"${SA_FLAG[@]}"} "$@"
+}
+
+create_job codemender-scan-job \
+    --cpu="${BACKEND_CPU}" --memory="${BACKEND_MEMORY}" \
+    --command=python3 --args=-u,-m,scan_job_cli \
+    --set-env-vars="${COMMON_ENV},ARTIFACTS_BUCKET=${BUCKET}" \
     --set-secrets="GITHUB_TOKEN=GITHUB_TOKEN:latest"
 
 if [[ -z "$IAP_AUDIENCE" ]]; then
