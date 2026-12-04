@@ -349,6 +349,8 @@ environment. `SERVICES` limits a release to some services.
 
 - [`docs/LARGE_REPO_ARCHITECTURE.md`](docs/LARGE_REPO_ARCHITECTURE.md): scale tiers, partial-clone
   manifest prefetching, GCS profile caching, model selection benchmarks, and live monorepo telemetry.
+- [`docs/FINDING_DEDUPLICATION_ARCHITECTURE.md`](docs/FINDING_DEDUPLICATION_ARCHITECTURE.md):
+  exact-fingerprint PR-gate matching vs. multi-signal cross-shard baseline deduplication.
 - [`parallel_execution_flows.md`](parallel_execution_flows.md): same-commit locking, cross-commit
   concurrency, finding sharding and draft-PR superseding.
 - [`enterprise_private_gitops_vpc_architecture.md`](enterprise_private_gitops_vpc_architecture.md):

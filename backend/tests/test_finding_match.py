@@ -150,5 +150,166 @@ class NormalizationTest(unittest.TestCase):
         self.assertIsNone(finding_line({}))
 
 
+class CrossShardDeduplicationTest(unittest.TestCase):
+    def setUp(self):
+        from finding_match import (
+            deduplicate_cross_shard_findings,
+            finding_line_range,
+            score_finding_similarity,
+        )
+        self.dedup = deduplicate_cross_shard_findings
+        self.line_range = finding_line_range
+        self.score = score_finding_similarity
+
+    def test_line_range_supports_snake_and_pascal_case(self):
+        self.assertEqual(self.line_range({"start_line": 14, "end_line": 20}), (14, 20))
+        self.assertEqual(self.line_range({"StartLine": 42, "EndLine": 40}), (42, 42))
+        self.assertEqual(self.line_range({"filepath": "app/routes.py:19"}), (19, 19))
+        self.assertEqual(self.line_range({}), (None, None))
+
+    def test_overlapping_shards_merge_with_provenance_and_widest_span(self):
+        first = {
+            "id": "f-shard-1",
+            "filepath": "src/server/routes/download.ts",
+            "cwe": "CWE-22",
+            "title": "Path traversal in downloadArchiveHandler",
+            "start_line": 14,
+            "end_line": 18,
+            "severity": "HIGH",
+            "shard_id": "shard-01",
+            "model": "gemini-4-hydrogen",
+        }
+        second = {
+            "id": "f-shard-2",
+            "FilePath": "./src/server/routes/download.ts",
+            "CWE": "CWE-22",
+            "Title": "Path traversal in downloadArchiveHandler",
+            "StartLine": 12,
+            "EndLine": 24,
+            "Severity": "HIGH",
+            "shard_id": "shard-02",
+            "model": "gemini-4-hydrogen",
+        }
+        merged = self.dedup([first, second])
+        self.assertEqual(len(merged), 1)
+        out = merged[0]
+        self.assertEqual((out["start_line"], out["end_line"]), (12, 24))
+        self.assertEqual(out["source_ids"], ["f-shard-1", "f-shard-2"])
+        self.assertEqual(out["source_shards"], ["shard-01", "shard-02"])
+        self.assertEqual(out["source_models"], ["gemini-4-hydrogen"])
+        # Original caller dicts must remain untouched.
+        self.assertNotIn("source_ids", first)
+        self.assertEqual(first["start_line"], 14)
+
+    def test_cross_model_cwe_family_drift_merges_and_keeps_models(self):
+        a = {
+            "id": "m1",
+            "filepath": "utils/diagnostics.py",
+            "cwe": "CWE-77",
+            "title": "Command injection in pingHost",
+            "start_line": 30,
+            "severity": "HIGH",
+            "shard_id": "shard-01",
+            "model": "gemini-flash",
+        }
+        b = {
+            "id": "m2",
+            "filepath": "utils/diagnostics.py",
+            "cwe": "CWE-78",
+            "title": "OS command injection in pingHost",
+            "start_line": 31,
+            "end_line": 34,
+            "severity": "HIGH",
+            "shard_id": "shard-03",
+            "model": "gemini-4-hydrogen",
+        }
+        self.assertGreaterEqual(self.score(a, b), 0.70)
+        merged = self.dedup([a, b])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["source_models"], ["gemini-flash", "gemini-4-hydrogen"])
+
+    def test_line_shift_within_window_merges_but_far_sinks_stay_separate(self):
+        base = {
+            "id": "sqli-1",
+            "filepath": "api/orders.py",
+            "cwe": "CWE-89",
+            "title": "SQL injection in fetchOrderRecords",
+            "start_line": 40,
+            "severity": "HIGH",
+        }
+        shifted = {
+            "id": "sqli-2",
+            "filepath": "api/orders.py",
+            "cwe": "CWE-89",
+            "title": "SQL injection in fetchOrderRecords",
+            "start_line": 48,
+            "severity": "HIGH",
+        }
+        distant = {
+            "id": "sqli-3",
+            "filepath": "api/orders.py",
+            "cwe": "CWE-89",
+            "title": "SQL injection in fetchOrderRecords",
+            "start_line": 120,
+            "severity": "HIGH",
+        }
+        self.assertGreaterEqual(self.score(base, shifted), 0.70)
+        self.assertLess(self.score(base, distant), 0.70)
+        merged = self.dedup([base, shifted, distant])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["source_ids"], ["sqli-1", "sqli-2"])
+        self.assertEqual(merged[1]["source_ids"], ["sqli-3"])
+
+    def test_different_files_hard_filter_even_with_same_id(self):
+        a = {"id": "dup-id", "filepath": "a/auth.py", "cwe": "CWE-89", "title": "SQLi in login", "start_line": 10}
+        b = {"id": "dup-id", "filepath": "b/auth.py", "cwe": "CWE-89", "title": "SQLi in login", "start_line": 10}
+        self.assertEqual(self.score(a, b), 0.0)
+        self.assertEqual(len(self.dedup([a, b])), 2)
+
+    def test_distinct_non_family_cwes_at_same_line_never_merge(self):
+        xss = {
+            "id": "xss-1",
+            "filepath": "web/render.py",
+            "cwe": "CWE-79",
+            "title": "Unsanitized template parameter in renderInvoice",
+            "start_line": 55,
+            "severity": "MEDIUM",
+        }
+        ssti = {
+            "id": "ssti-1",
+            "filepath": "web/render.py",
+            "cwe": "CWE-1336",
+            "title": "Unsanitized template parameter in renderInvoice",
+            "start_line": 55,
+            "severity": "CRITICAL",
+        }
+        self.assertEqual(self.score(xss, ssti), 0.0)
+        self.assertEqual(len(self.dedup([xss, ssti], threshold=0.50)), 2)
+
+    def test_severity_escalation_is_preserved_on_merge(self):
+        low = {
+            "id": "s1",
+            "filepath": "server/proxy.go",
+            "cwe": "CWE-918",
+            "title": "SSRF in forwardWebhook",
+            "start_line": 88,
+            "severity": "MEDIUM",
+            "shard_id": "shard-01",
+        }
+        crit = {
+            "id": "s2",
+            "filepath": "server/proxy.go",
+            "cwe": "CWE-918",
+            "title": "SSRF in forwardWebhook",
+            "start_line": 88,
+            "severity": "CRITICAL",
+            "shard_id": "shard-02",
+        }
+        merged = self.dedup([low, crit])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["severity"], "CRITICAL")
+        self.assertEqual(merged[0]["source_ids"], ["s1", "s2"])
+
+
 if __name__ == "__main__":
     unittest.main()
