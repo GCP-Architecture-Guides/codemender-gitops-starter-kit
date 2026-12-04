@@ -113,42 +113,34 @@ flowchart LR
 
 ---
 
-## ⚡ Scenario 3: Enterprise Map-Reduce Finding Sharding
+## ⚡ Scenario 3: Parallel Per-Finding PR Verification & Baseline Scan Sharding
 
-For massive repositories with 10+ findings, the gateway shards findings across parallel Cloud Run worker instances:
+CodeMender supports two complementary parallel fan-out modes:
+
+### 3.1 Isolated Per-Finding PR `/verify` Worktrees (`backend/verify_workspaces.py`)
+
+When a PR `/verify` command targets more than `PARALLEL_SHARDING_THRESHOLD` findings (default `4`) on a real git checkout (with `MAX_VERIFY_WORKERS > 1`, default `2`, clamped `1–4`), `codemender-backend` fans out safely inside the same container without sharing directories, `.exploit/` state, or localhost ports:
+
+1. If CodeMender state is not yet hydrated from GCS, unique file paths are pre-indexed sequentially once so `.cm_project` and `state.db` are populated before worktrees spawn.
+2. Each finding runs under `asyncio.Semaphore(MAX_VERIFY_WORKERS)` inside a detached `git worktree` (`/tmp/session-{sha}-{safe_fid}-{idx}`) that inherits any active sparse-checkout rules and receives a copied `.cm_project` plus a clean `.exploit/` folder.
+3. Each shard receives a dedicated 20-port localhost block (`PORT` / `CM_VERIFY_PORT_BASE = 18000 + idx * 20` plus a matching `--context` range hint).
+4. Worktrees are unconditionally removed in `finally` (`git worktree remove --force` + `shutil.rmtree` + `git worktree prune`), even on exceptions or `asyncio.CancelledError`.
+5. `asyncio.gather` preserves deterministic row order for the consolidated PR comment table.
+
+### 3.2 3-Stage Parallel Baseline Scan (`codemender-scan-job`)
+
+For full-repository or mega-monorepo baseline scans, the thin GitHub Actions template (`templates/github-workflows/codemender-baseline-scan.yml.example`) orchestrates three Cloud Run Job stages (`7200s` timeout, reusing the same Docker image):
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Dev as Developer / PR Comment
-    participant GW as API Gateway (Cloud Run)
-    participant Q as Cloud Tasks Queue
-    participant W1 as Worker 1 (Finding #1)
-    participant W2 as Worker 2 (Finding #2)
-    participant W3 as Worker 3 (Finding #3)
-    participant BQ as BigQuery Analytics
-    participant PR as GitHub PR
-
-    Dev->>GW: Trigger /verify all (10 Findings)
-    GW->>Q: Enqueue Task 1 for Finding #1
-    GW->>Q: Enqueue Task 2 for Finding #2
-    GW->>Q: Enqueue Task 3 for Finding #3
-    GW-->>Dev: 202 Accepted (Verification started in parallel)
-
-    par Parallel Worker Execution (Concurrency = 1 per container)
-        Q->>W1: Verify Finding #1 in isolated container
-        Q->>W2: Verify Finding #2 in isolated container
-        Q->>W3: Verify Finding #3 in isolated container
-    end
-
-    W1->>BQ: Stream Token Usage (Task: cm_verify)
-    W2->>BQ: Stream Token Usage (Task: cm_verify)
-    W3->>BQ: Stream Token Usage (Task: cm_verify)
-
-    W1->>PR: Update finding status table
-    W2->>PR: Update finding status table
-    W3->>PR: Update finding status table
-    Note over Dev,PR: Entire PR verified in ~3 minutes total wall-clock time
+flowchart LR
+    P["Stage 1: plan\n(scan_planner.py)\nWarm GCS profile cache\nEmit scan-plan.json"] --> S1["Stage 2: shard-01\n(max-parallel: 8)\ndeep_workers=2"]
+    P --> S2["Stage 2: shard-02\nSparse checkout +\n1-hop deps"]
+    P --> SN["Stage 2: shard-0N\nIsolated Cloud Run Job\nExit-50 tracked"]
+    S1 --> C["Stage 3: consolidate\n(scan_consolidator.py)\nCross-shard dedup\nSARIF 2.1.0 + summary.md"]
+    S2 --> C
+    SN --> C
+    C --> CS["GitHub Code Scanning\n(default SARIF upload)"]
+    C -.->|opt-in create_issues=true| GH["GitHub Issues\n(REST API)"]
 ```
 
 ---
@@ -194,5 +186,6 @@ sequenceDiagram
 | **Verify + Fix on same PR** | `workspace-{head_sha}` | `/tmp/session-{head_sha}` | **Sequential / Mutex** | First task acquires lock; second task aborts to prevent git tree corruption. |
 | **`/verify all` on same PR** | `workspace-{head_sha}` | `/tmp/session-{head_sha}` | **Sequential Loop** | 1 task holds lock, iterates findings, resets workspace between each test. |
 | **Simultaneous PR #25 & PR #26** | `workspace-{sha1}`<br>`workspace-{sha2}` | `/tmp/session-{sha1}`<br>`/tmp/session-{sha2}` | **100% Parallel** | Independent locks & directories. Upgraded 4GB RAM handles both without OOM. |
-| **Sharded Finding Verification** | `workspace-{sha}-{finding_id}` | Isolated container `/tmp` | **Map-Reduce Parallel** | $N$ parallel containers verify $N$ findings simultaneously in $\approx 3$ minutes flat. |
+| **Parallel PR `/verify` (`> 4` findings)** | `workspace-{head_sha}` | `/tmp/session-{sha}-{fid}-{idx}` (`git worktree`) | **Bounded Parallel** | `MAX_VERIFY_WORKERS` (default `2`, clamped `1–4`), isolated `.exploit/`, dedicated 20-port blocks (`18000 + idx * 20`), deterministic `finally` cleanup. |
+| **Parallel Baseline Scan** | N/A (run ID scoped in GCS) | Ephemeral Cloud Run Job (`codemender-scan-job`) | **3-Stage Map-Reduce** | `plan` → up to `8` parallel shards (`max-parallel: 8`) → single-writer `consolidate` (SARIF + `summary.md`, opt-in REST issues). |
 | **Iterative PR Commits** | `workspace-{head_sha}` | `/tmp/session-{head_sha}` | **Superseding Cancel** | Active task registry cancels older in-flight scan; updates pinned comment in-place. |
