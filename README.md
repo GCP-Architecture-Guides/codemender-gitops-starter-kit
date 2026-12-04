@@ -321,6 +321,7 @@ environment. `SERVICES` limits a release to some services.
 | `CM_DISABLE_SANDBOX` | `true` in `deploy.sh` | Cloud Run containers are already ephemeral; set `false` (or deploy with `--keep-cm-sandbox`) to enforce the nested CLI sandbox |
 | `CM_STALL_DETECTION` | `on` in `deploy.sh` | Aborts stalled CLI sessions cleanly with fail-closed exit code `50` |
 | `CM_MONOREPO_FILE_THRESHOLD` | `10000` | File-count threshold enabling monorepo sparse-checkout scoping on `/verify` and `/fix` |
+| `MAX_VERIFY_WORKERS` | `2` (clamped `1–4`) | Max concurrent isolated `git worktree` verifications when PR `/verify` exceeds `PARALLEL_SHARDING_THRESHOLD` (default `4`) |
 | `SCAN_SKIP_PREFIXES` | `backend/,frontend/,scripts/,scratch/,configs/,.github/,.gemini/` | Comma-separated path prefixes skipped by PR scans; set to `""` to scan all folders (e.g., monorepos with app code in `backend/` or `frontend/`) |
 | `GEMINI_MODEL_NAME` | `gemini-4-hydrogen` | Default CodeMender and Vertex AI Gemini model (`--model` in `deploy.sh`) |
 

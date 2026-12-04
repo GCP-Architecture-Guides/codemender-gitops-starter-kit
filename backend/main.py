@@ -1907,10 +1907,11 @@ async def _verify_findings_task(repo_name: str, commit_sha: str, finding_ids: li
 
         verify_logs = {}  # finding id -> redacted cm verify output, for the dashboard
 
-        async def _verify_single_finding(tv):
+        async def _verify_single_finding(tv, shard_workspace: str = None, port_base: int = None):
             fid = tv.get("id") or tv.get("display_id")
             filepath = tv.get("file_path") or tv.get("filepath")
             vuln_type = tv.get("cwe") or tv.get("vuln_type") or tv.get("category")
+            active_workspace = shard_workspace or workspace_path
             try:
                 local_finding_id = fid
                 if not state_hydrated and filepath:
@@ -1934,13 +1935,21 @@ async def _verify_findings_task(repo_name: str, commit_sha: str, finding_ids: li
                     logger.info(f"⚡ Fast-path active: Verifying finding {fid} directly using hydrated state.")
                 
                 import shutil
-                shutil.rmtree(Path(workspace_path) / ".exploit", ignore_errors=True)
-                verify_out = await cm_verify(commit_sha, local_finding_id)
+                shutil.rmtree(Path(active_workspace) / ".exploit", ignore_errors=True)
+                if shard_workspace is not None or port_base is not None:
+                    verify_out = await cm_verify(
+                        commit_sha,
+                        local_finding_id,
+                        workspace_path=active_workspace,
+                        port_base=port_base,
+                    )
+                else:
+                    verify_out = await cm_verify(commit_sha, local_finding_id)
                 
                 # Extract exploit confidence and verdict from .exploit/info.yaml
                 confidence = "n/a"  # shown when info.yaml gives no confidence (was a made-up 100%)
                 info_status = ""
-                info_path = Path(workspace_path) / ".exploit" / "info.yaml"
+                info_path = Path(active_workspace) / ".exploit" / "info.yaml"
                 if info_path.exists():
                     try:
                         info_content = info_path.read_text(encoding="utf-8", errors="replace")
@@ -1957,7 +1966,7 @@ async def _verify_findings_task(repo_name: str, commit_sha: str, finding_ids: li
                 ) and info_status not in ("invalid", "false_positive", "unexploitable")
                 
                 # Upload verification artifacts to GCS
-                uploaded_arts = await upload_verification_artifacts(commit_sha, workspace_path, fid)
+                uploaded_arts = await upload_verification_artifacts(commit_sha, active_workspace, fid)
                 verify_logs[fid] = redact(verify_out or "")[-8000:]
                 await asyncio.to_thread(
                     record_verification_output, commit_sha, dict(verify_logs),
@@ -1982,7 +1991,7 @@ async def _verify_findings_task(repo_name: str, commit_sha: str, finding_ids: li
                     table_row = f"| `{fid}` | ❌ **FAILED** | Exploit execution failed (vulnerability not active or unreachable). | - |\n"
                 
                 # Build detail block for this finding
-                exploit_dir = Path(workspace_path) / ".exploit"
+                exploit_dir = Path(active_workspace) / ".exploit"
                 exploit_script = ""
                 exploit_plan = ""
                 if exploit_dir.exists():
@@ -2046,44 +2055,72 @@ async def _verify_findings_task(repo_name: str, commit_sha: str, finding_ids: li
                 return table_row, err_detail
 
         # ========================================================
-        # SEQUENTIAL VERIFICATION
+        # VERIFICATION EXECUTION (PARALLEL WORKTREES OR SEQUENTIAL)
         # ========================================================
-        # Verification is deliberately serialized. Every shard resolves its workspace from the
-        # commit SHA -- cm_verify runs with cwd=/tmp/session-{commit_sha} -- so running findings
-        # concurrently meant N exploits sharing one directory. Three failure modes came out of
-        # that, and the first is a security regression rather than a cosmetic bug:
-        #
-        #   1. Mock servers raced for the same port. Losers returned connection refused, so
-        #      "EXPLOIT SUCCESSFUL" never appeared and a live vulnerability was recorded as
-        #      VERIFICATION_FAILED -- a false negative on the exact PRs (>4 findings) that
-        #      warrant the most scrutiny.
-        #   2. Confidence was read from a single .exploit/info.yaml that every shard overwrote,
-        #      so findings could be annotated with another finding's confidence.
-        #   3. The git reset below never ran in the parallel path, letting exploit residue from
-        #      one finding leak into the next.
-        #
-        # Restoring parallelism requires per-shard workspaces (/tmp/session-{sha}-{finding_id}),
-        # an explicit workspace_path argument on cm_verify instead of deriving it from the
-        # session ID, and a dedicated port range per shard. Tracked as future work.
-        if len(to_verify) > PARALLEL_SHARDING_THRESHOLD:
-            logger.info(
-                f"Finding count ({len(to_verify)}) exceeds threshold ({PARALLEL_SHARDING_THRESHOLD}), "
-                "but verification is serialized: shards share one workspace. "
-                "Per-shard workspaces are required before this can fan out."
-            )
+        # Above PARALLEL_SHARDING_THRESHOLD (when backed by a real git checkout and
+        # MAX_VERIFY_WORKERS > 1), each finding verifies inside its own detached git
+        # worktree (/tmp/session-{sha}-{fid}-{idx}) with a fresh .exploit/ directory
+        # and dedicated 20-port localhost block (18000 + idx * 20), bounded by an
+        # asyncio.Semaphore and unconditionally removed in finally. Small PRs
+        # (<= PARALLEL_SHARDING_THRESHOLD) remain sequential on the primary workspace.
+        from verify_workspaces import (
+            get_max_verify_workers,
+            is_git_repo,
+            run_parallel_verifications,
+        )
+        max_verify_workers = get_max_verify_workers()
+        use_parallel_worktrees = (
+            len(to_verify) > PARALLEL_SHARDING_THRESHOLD
+            and max_verify_workers > 1
+            and is_git_repo(workspace_path)
+        )
 
-        git_ws = GitWorkspace(commit_sha, repo=repo_name)
-        for tv in to_verify:
-            await session.raise_if_cancelled()
-            table_row, detail = await _verify_single_finding(tv)
-            results_report += table_row
-            if detail:
-                detail_blocks.append(detail)
-            # Reset workspace to clean git state between tests
-            try:
-                await git_ws._run_command(["git", "checkout", "HEAD", "--", "."])
-            except Exception:
-                pass
+        if use_parallel_worktrees:
+            logger.info(
+                f"Verifying {len(to_verify)} findings concurrently across isolated git worktrees "
+                f"(threshold={PARALLEL_SHARDING_THRESHOLD}, max_workers={max_verify_workers})."
+            )
+            # Pre-index unique filepaths sequentially before creating worktrees so
+            # .cm_project and state.db are hydrated once without duplicate triage runs.
+            if not state_hydrated:
+                from agents import run_triage_agent
+                from gcs_helpers import upload_codemender_state_bundle
+                for tv in to_verify:
+                    fp = tv.get("file_path") or tv.get("filepath")
+                    if fp and fp not in cached_local_findings:
+                        await session.raise_if_cancelled()
+                        append_scan_step(commit_sha, "find", f"Indexing code AST once for {fp} before parallel verify...")
+                        cached_local_findings[fp] = await run_triage_agent(commit_sha, fp, repo_name=repo_name)
+                        await asyncio.to_thread(upload_codemender_state_bundle, commit_sha, workspace_path)
+
+            async def _run_isolated(tv, wt_path: str, port_base: int):
+                return await _verify_single_finding(tv, shard_workspace=wt_path, port_base=port_base)
+
+            shard_results = await run_parallel_verifications(
+                to_verify,
+                workspace_path,
+                _run_isolated,
+                finding_id_fn=lambda tv: str(tv.get("id") or tv.get("display_id") or "finding"),
+                max_workers=max_verify_workers,
+                cancel_check=session.raise_if_cancelled,
+            )
+            for table_row, detail in shard_results:
+                results_report += table_row
+                if detail:
+                    detail_blocks.append(detail)
+        else:
+            git_ws = GitWorkspace(commit_sha, repo=repo_name)
+            for tv in to_verify:
+                await session.raise_if_cancelled()
+                table_row, detail = await _verify_single_finding(tv)
+                results_report += table_row
+                if detail:
+                    detail_blocks.append(detail)
+                # Reset workspace to clean git state between tests
+                try:
+                    await git_ws._run_command(["git", "checkout", "HEAD", "--", "."])
+                except Exception:
+                    pass
 
         # Append all detail blocks after the table
         if detail_blocks:

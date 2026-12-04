@@ -521,22 +521,30 @@ def cm_profile_context_args(session_id: str | None = None) -> list:
     return ["--context", profile_ctx] if profile_ctx else []
 
 
-def cm_verify_context_args(session_id: str | None = None) -> list:
+def cm_verify_context_args(session_id: str | None = None, port_base: int | None = None) -> list:
     """`--context <text>` argv elements for `cm verify` (never a shell string).
 
-    The text is CM_VERIFY_CONTEXT when that variable is set (an empty value disables the flag),
-    else the default runtime guidance (_DEFAULT_CM_VERIFY_CONTEXT), augmented with any cached
-    neutral runtime profile context for `session_id`.
+    The text is CM_VERIFY_CONTEXT when that variable is set (an empty value disables the flag
+    unless ``port_base`` is specified for parallel verification isolation), else the default
+    runtime guidance (_DEFAULT_CM_VERIFY_CONTEXT), augmented with any cached neutral runtime
+    profile context for `session_id` and an optional dedicated localhost port range hint.
     """
     text = os.environ.get("CM_VERIFY_CONTEXT")
     if text is None:
         text = _DEFAULT_CM_VERIFY_CONTEXT
     text = text.strip()
-    if not text:
+    port_hint = ""
+    if port_base is not None:
+        base_num = int(port_base)
+        port_hint = (
+            f"Bind any local test or mock servers strictly inside localhost ports "
+            f"{base_num}-{base_num + 19} (PORT={base_num}) to avoid colliding with "
+            f"concurrent verifications."
+        )
+    if not text and not port_hint:
         return []
-    profile_ctx = _load_session_profile_context(session_id)
-    combined = f"{text} {profile_ctx}".strip() if profile_ctx else text
-    return ["--context", combined]
+    parts = [p for p in (text, _load_session_profile_context(session_id) if text else "", port_hint) if p]
+    return ["--context", " ".join(parts).strip()]
 
 
 def _display_cmd(cmd: list) -> str:
@@ -795,8 +803,14 @@ class CmCommandError(RuntimeError):
         self.output_tail = output_tail
 
 
-async def _run_cm_cmd(cmd: list, session_id: str, run_info: dict = None) -> str:
-    """Runs a CodeMender CLI command in /tmp/session-{session_id} and returns its stripped stdout.
+async def _run_cm_cmd(
+    cmd: list,
+    session_id: str,
+    run_info: dict = None,
+    workspace_path: str = None,
+    port_base: int = None,
+) -> str:
+    """Runs a CodeMender CLI command in ``workspace_path`` (default /tmp/session-{session_id}).
 
     Hardened runner shared by every cm call: own process group (a timeout or cancellation also kills
     children such as mock servers), the process-wide CLI semaphore, the per-command deadline
@@ -806,7 +820,7 @@ async def _run_cm_cmd(cmd: list, session_id: str, run_info: dict = None) -> str:
     ``run_info`` is a dict it receives the last attempt's stdout, stderr, returncode, timed_out,
     duration, timeout, model and command, also on failure.
     """
-    cwd = f"/tmp/session-{session_id}"
+    cwd = workspace_path or f"/tmp/session-{session_id}"
     cmd = list(cmd)  # Model fallback edits a copy, never the caller's list.
     cmd_str = _display_cmd(cmd)
     logger.info(f"Running cm command: {cmd_str} in CWD: {cwd}")
@@ -852,8 +866,12 @@ async def _run_cm_cmd(cmd: list, session_id: str, run_info: dict = None) -> str:
     timeout_task = task if any(sub in cmd for sub in ("find", "verify", "fix")) else "cm_other"
     cmd_timeout = cm_command_timeout(timeout_task)
     
-    # Calculate isolated port for this workspace session to avoid port clashes
-    session_port = 5000 + (int(hashlib.md5(session_id.encode()).hexdigest()[:4], 16) % 1000)
+    # Calculate isolated port for this workspace session (or explicit per-finding shard port base).
+    session_port = (
+        int(port_base)
+        if port_base is not None
+        else 5000 + (int(hashlib.md5(session_id.encode()).hexdigest()[:4], 16) % 1000)
+    )
     
     async with _CLI_SEMAPHORE:
         attempt = 0  # Failed attempts consumed so far; model fallbacks do not count.
@@ -871,6 +889,8 @@ async def _run_cm_cmd(cmd: list, session_id: str, run_info: dict = None) -> str:
             
             cmd_env = _cm_subprocess_env()
             cmd_env["PORT"] = str(session_port)  # Isolated workspace port
+            if port_base is not None:
+                cmd_env["CM_VERIFY_PORT_BASE"] = str(session_port)
 
             process = await asyncio.create_subprocess_exec(
                 cmd[0],
@@ -1075,21 +1095,33 @@ async def cm_find(session_id: str, filepath: str, model: str = None) -> str:
     return await _run_cm_cmd(cmd, session_id)
 
 @tool
-async def cm_verify(session_id: str, vuln_id: str, model: str = None) -> str:
+async def cm_verify(
+    session_id: str,
+    vuln_id: str,
+    model: str = None,
+    workspace_path: str = None,
+    port_base: int = None,
+) -> str:
     """Verifies a vulnerability by running a sandboxed exploit simulation.
 
     Args:
         session_id: The unique identifier of the active session.
         vuln_id: The vulnerability finding ID.
         model: Optional model override.
+        workspace_path: Optional isolated worktree directory (defaults to /tmp/session-{session_id}).
+        port_base: Optional starting localhost port reserved for concurrent verification shards.
     """
     selected_model = resolve_model("verify", model, session_id)
     # Runtime guidance for the verification agent (CM_VERIFY_CONTEXT; separate argv elements).
     cmd = [
         "cm", "verify", vuln_id, "-y", "--bypass-warning",
         "--plain", "--skip-toolchain-check", "--no-reset", "--duration", _cm_duration_arg("cm_verify"),
-        "--model", selected_model, *cm_verify_context_args(session_id),
+        "--model", selected_model, *cm_verify_context_args(session_id, port_base=port_base),
     ]
+    if workspace_path is not None or port_base is not None:
+        return await _run_cm_cmd(
+            cmd, session_id, workspace_path=workspace_path, port_base=port_base
+        )
     return await _run_cm_cmd(cmd, session_id)
 
 @tool
