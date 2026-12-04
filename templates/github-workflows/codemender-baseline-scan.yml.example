@@ -1,0 +1,249 @@
+# 3-stage parallel baseline scan workflow template for CodeMender.
+#
+# Copy this file to .github/workflows/codemender-baseline-scan.yml on the protected
+# repository's main branch, run `./scripts/setup_wif.sh --allow-baseline-workflow ...`,
+# and replace the placeholders:
+#   YOUR_PROJECT_NUMBER  gcloud projects describe PROJECT_ID --format='value(projectNumber)'
+#   YOUR_PROJECT_ID      your Google Cloud project ID
+#   YOUR_REGION          Cloud Run region hosting codemender-scan-job (e.g. us-central1)
+#
+# Architecture:
+# - GitHub Actions acts strictly as a thin event dispatcher (zero repo checkout or scanning on
+#   GitHub-hosted runners). All profiling, sharding, AI scanning, and consolidation execute on
+#   the `codemender-scan-job` Cloud Run Job (reusing the same container image as the backend).
+# - Default output is SARIF 2.1.0 uploaded to GitHub Code Scanning + GCS `summary.md`.
+#   GitHub Issue creation is opt-in (`create_issues: false` by default).
+name: CodeMender Parallel Baseline Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or tag to scan (default: main)'
+        required: false
+        default: 'main'
+        type: string
+      strategy:
+        description: 'Mega-monorepo sharding strategy'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - full_sharded_sweep
+      target_path:
+        description: 'Optional directory/file prefix to scope the scan (empty = full repo)'
+        required: false
+        default: ''
+        type: string
+      model:
+        description: 'Gemini model override'
+        required: false
+        default: 'gemini-4-hydrogen'
+        type: string
+      max_shards:
+        description: 'Maximum parallel Cloud Run Job shards (1-8)'
+        required: false
+        default: '8'
+        type: string
+      extra_risk_tokens:
+        description: 'Optional comma-separated domain risk tokens (e.g. processor:6,gateway:5)'
+        required: false
+        default: ''
+        type: string
+      create_issues:
+        description: 'Open deduplicated GitHub Issues via REST API (opt-in)'
+        required: false
+        default: false
+        type: boolean
+      upload_sarif:
+        description: 'Upload consolidated SARIF 2.1.0 to GitHub Code Scanning'
+        required: false
+        default: true
+        type: boolean
+      fail_on_incomplete:
+        description: 'Fail the consolidate job if any shard exits incomplete (e.g. exit 50 / 124)'
+        required: false
+        default: false
+        type: boolean
+  # Uncomment to run a weekly scheduled baseline scan:
+  # schedule:
+  #   - cron: '0 4 * * 1'
+
+permissions: {}
+
+env:
+  GCP_PROJECT_ID: 'YOUR_PROJECT_ID'
+  GCP_REGION: 'YOUR_REGION'
+  WIF_PROVIDER: 'projects/YOUR_PROJECT_NUMBER/locations/global/workloadIdentityPools/github-pool/providers/github-provider'
+  WIF_SERVICE_ACCOUNT: 'codemender-trigger@YOUR_PROJECT_ID.iam.gserviceaccount.com'
+  SCAN_JOB_NAME: 'codemender-scan-job'
+  ARTIFACTS_BUCKET: 'YOUR_PROJECT_ID-artifacts'
+
+jobs:
+  plan:
+    name: Stage 1 - Plan Shards
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    outputs:
+      scan_run_id: ${{ steps.plan.outputs.scan_run_id }}
+      shard_matrix: ${{ steps.plan.outputs.shard_matrix }}
+      scan_ref: ${{ steps.plan.outputs.scan_ref }}
+    steps:
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@71f986410dfbc7added4569d411d040a91dc6935 # v2.1.8
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@f0990588f1e5b5af6827153b93673613abdc6ec7 # v2.1.1
+
+      - name: Execute Stage 1 planner job
+        id: plan
+        env:
+          INPUT_REPO: ${{ github.repository }}
+          INPUT_RUN_ID: ${{ github.run_id }}
+          INPUT_RUN_ATTEMPT: ${{ github.run_attempt }}
+          INPUT_REF: ${{ inputs.ref || 'main' }}
+          INPUT_STRATEGY: ${{ inputs.strategy || 'auto' }}
+          INPUT_TARGET_PATH: ${{ inputs.target_path || '' }}
+          INPUT_MAX_SHARDS: ${{ inputs.max_shards || '8' }}
+          INPUT_EXTRA_RISK_TOKENS: ${{ inputs.extra_risk_tokens || '' }}
+        run: |
+          set -euo pipefail
+          SCAN_RUN_ID="gha-${INPUT_RUN_ID}-${INPUT_RUN_ATTEMPT}"
+          if [[ ! "${INPUT_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid ref input" >&2; exit 2
+          fi
+          if [[ ! "${INPUT_MAX_SHARDS}" =~ ^[1-8]$ ]]; then
+            echo "max_shards must be an integer from 1 to 8" >&2; exit 2
+          fi
+          if [[ -n "${INPUT_TARGET_PATH}" && ! "${INPUT_TARGET_PATH}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid target_path input" >&2; exit 2
+          fi
+          if [[ -n "${INPUT_EXTRA_RISK_TOKENS}" && ! "${INPUT_EXTRA_RISK_TOKENS}" =~ ^[A-Za-z0-9_:,[:space:]]+$ ]]; then
+            echo "Invalid extra_risk_tokens input" >&2; exit 2
+          fi
+
+          ENV_VARS="^|^CM_JOB_ACTION=plan|GITHUB_REPOSITORY=${INPUT_REPO}|SCAN_REF=${INPUT_REF}|SCAN_RUN_ID=${SCAN_RUN_ID}|ARTIFACTS_BUCKET=${ARTIFACTS_BUCKET}|SCAN_STRATEGY=${INPUT_STRATEGY}|TARGET_PATH=${INPUT_TARGET_PATH}|MAX_SHARDS=${INPUT_MAX_SHARDS}|EXTRA_RISK_TOKENS=${INPUT_EXTRA_RISK_TOKENS}"
+          gcloud run jobs execute "${SCAN_JOB_NAME}" \
+            --project="${GCP_PROJECT_ID}" \
+            --region="${GCP_REGION}" \
+            --update-env-vars="${ENV_VARS}" \
+            --wait
+
+          GCS_BASE="gs://${ARTIFACTS_BUCKET}/${INPUT_REPO}/scans/${SCAN_RUN_ID}"
+          gcloud storage cp "${GCS_BASE}/scan-plan.json" /tmp/scan-plan.json
+          gcloud storage cp "${GCS_BASE}/scan-plan.md" /tmp/scan-plan.md || true
+          if [[ -f /tmp/scan-plan.md ]]; then
+            cat /tmp/scan-plan.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          SHARD_MATRIX=$(python3 -c 'import json; p=json.load(open("/tmp/scan-plan.json")); print(json.dumps([s["shard_id"] for s in p.get("shards", [])]))')
+          echo "scan_run_id=${SCAN_RUN_ID}" >> "${GITHUB_OUTPUT}"
+          echo "shard_matrix=${SHARD_MATRIX}" >> "${GITHUB_OUTPUT}"
+          echo "scan_ref=${INPUT_REF}" >> "${GITHUB_OUTPUT}"
+
+  scan-shard:
+    name: Stage 2 - Scan (${{ matrix.shard_id }})
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard_id: ${{ fromJson(needs.plan.outputs.shard_matrix) }}
+    steps:
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@71f986410dfbc7added4569d411d040a91dc6935 # v2.1.8
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@f0990588f1e5b5af6827153b93673613abdc6ec7 # v2.1.1
+
+      - name: Execute Stage 2 shard worker job
+        env:
+          INPUT_REPO: ${{ github.repository }}
+          INPUT_REF: ${{ needs.plan.outputs.scan_ref }}
+          INPUT_SCAN_RUN_ID: ${{ needs.plan.outputs.scan_run_id }}
+          INPUT_SHARD_ID: ${{ matrix.shard_id }}
+          INPUT_MODEL: ${{ inputs.model || 'gemini-4-hydrogen' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_MODEL}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid model input" >&2; exit 2
+          fi
+          ENV_VARS="^|^CM_JOB_ACTION=shard|GITHUB_REPOSITORY=${INPUT_REPO}|SCAN_REF=${INPUT_REF}|SCAN_RUN_ID=${INPUT_SCAN_RUN_ID}|ARTIFACTS_BUCKET=${ARTIFACTS_BUCKET}|SHARD_ID=${INPUT_SHARD_ID}|SCAN_MODEL=${INPUT_MODEL}"
+          gcloud run jobs execute "${SCAN_JOB_NAME}" \
+            --project="${GCP_PROJECT_ID}" \
+            --region="${GCP_REGION}" \
+            --update-env-vars="${ENV_VARS}" \
+            --wait
+
+  consolidate:
+    name: Stage 3 - Consolidate & Publish SARIF
+    needs: [plan, scan-shard]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      security-events: write
+    steps:
+      - name: Authenticate to Google Cloud via WIF
+        uses: google-github-actions/auth@71f986410dfbc7added4569d411d040a91dc6935 # v2.1.8
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@f0990588f1e5b5af6827153b93673613abdc6ec7 # v2.1.1
+
+      - name: Execute Stage 3 consolidator job
+        id: consolidate
+        env:
+          INPUT_REPO: ${{ github.repository }}
+          INPUT_REF: ${{ needs.plan.outputs.scan_ref }}
+          INPUT_SCAN_RUN_ID: ${{ needs.plan.outputs.scan_run_id }}
+          INPUT_CREATE_ISSUES: ${{ inputs.create_issues == true && 'true' || 'false' }}
+          INPUT_FAIL_ON_INCOMPLETE: ${{ inputs.fail_on_incomplete == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          ENV_VARS="^|^CM_JOB_ACTION=consolidate|GITHUB_REPOSITORY=${INPUT_REPO}|SCAN_REF=${INPUT_REF}|SCAN_RUN_ID=${INPUT_SCAN_RUN_ID}|ARTIFACTS_BUCKET=${ARTIFACTS_BUCKET}|CREATE_ISSUES=${INPUT_CREATE_ISSUES}|FAIL_ON_INCOMPLETE=false"
+          gcloud run jobs execute "${SCAN_JOB_NAME}" \
+            --project="${GCP_PROJECT_ID}" \
+            --region="${GCP_REGION}" \
+            --update-env-vars="${ENV_VARS}" \
+            --wait
+
+          GCS_OUT="gs://${ARTIFACTS_BUCKET}/${INPUT_REPO}/scans/${INPUT_SCAN_RUN_ID}/consolidated"
+          mkdir -p /tmp/cm-out
+          gcloud storage cp "${GCS_OUT}/summary.md" /tmp/cm-out/summary.md
+          gcloud storage cp "${GCS_OUT}/codemender.sarif" /tmp/cm-out/codemender.sarif
+          gcloud storage cp "${GCS_OUT}/stats.json" /tmp/cm-out/stats.json
+          cat /tmp/cm-out/summary.md >> "${GITHUB_STEP_SUMMARY}"
+
+          ANY_INCOMPLETE=$(python3 -c 'import json; print("true" if json.load(open("/tmp/cm-out/stats.json")).get("any_incomplete") else "false")')
+          echo "any_incomplete=${ANY_INCOMPLETE}" >> "${GITHUB_OUTPUT}"
+          if [[ "${ANY_INCOMPLETE}" == "true" ]]; then
+            echo "::warning::One or more baseline scan shards were incomplete (missing or exit 50/124); inspect summary.md before treating zero findings as clean."
+          fi
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: ${{ inputs.upload_sarif != false }}
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        with:
+          sarif_file: /tmp/cm-out/codemender.sarif
+          category: codemender-baseline
+
+      - name: Enforce fail-closed completeness gate (optional)
+        if: ${{ inputs.fail_on_incomplete == true && steps.consolidate.outputs.any_incomplete == 'true' }}
+        run: |
+          echo "Baseline scan completed with incomplete shards and fail_on_incomplete=true." >&2
+          exit 50
