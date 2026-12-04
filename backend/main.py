@@ -806,6 +806,39 @@ def filter_findings_by_targets(findings: list[dict], target_ids: list[str]) -> l
     from command_parse import select_findings
     return select_findings(findings, target_ids)[0]
 
+_DEFAULT_SCAN_SKIP_PREFIXES = (
+    "backend/",
+    "frontend/",
+    "scripts/",
+    "scratch/",
+    "configs/",
+    ".github/",
+    ".gemini/",
+)
+
+
+def get_scan_skip_prefixes() -> tuple[str, ...]:
+    """Returns path prefixes excluded from PR scans.
+
+    Defaults to the starter kit's own framework folders so self-hosted demos skip tooling changes.
+    Set `SCAN_SKIP_PREFIXES` to a comma-separated list (or `""` to scan every directory, e.g. in
+    monorepos whose application code lives under `backend/` or `frontend/`).
+    """
+    raw = os.getenv("SCAN_SKIP_PREFIXES")
+    if raw is None:
+        return _DEFAULT_SCAN_SKIP_PREFIXES
+    out: list[str] = []
+    for item in raw.split(","):
+        clean = item.strip()
+        while clean.startswith("./"):
+            clean = clean[2:]
+        clean = clean.lstrip("/")
+        if not clean:
+            continue
+        out.append(clean if clean.endswith("/") else f"{clean}/")
+    return tuple(out)
+
+
 def ensure_codemender_config():
     """Ensures CodeMender global config and command policy match CLI v0.26.0 schemas."""
     import os
@@ -1043,13 +1076,17 @@ async def _process_pr_scan_event(payload: dict, run_id: str = None):
         changed_files = await git_ws.get_cumulative_diff_files(base_branch=base_branch)
         logger.info(f"Cumulative PR diff files for PR #{pr_number}: {changed_files}")
 
-        supported_exts = {".ts", ".js", ".py", ".go", ".java", ".cpp", ".c", ".rb", ".php", ".sh", ".tf"}
+        supported_exts = {
+            ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+            ".py", ".go", ".java", ".cpp", ".c", ".rb", ".php", ".sh", ".tf",
+        }
+        skip_prefixes = get_scan_skip_prefixes()
         target_files = []
         for f in changed_files:
-            # Skip CodeMender framework, tooling, configuration, and CI files
-            if any(f.startswith(prefix) for prefix in ["backend/", "frontend/", "scripts/", "scratch/", "configs/", ".github/", ".gemini/"]):
+            # Skip configured tooling, configuration, and CI path prefixes (SCAN_SKIP_PREFIXES)
+            if skip_prefixes and any(f.startswith(prefix) for prefix in skip_prefixes):
                 continue
-            if os.path.splitext(f)[1] in supported_exts:
+            if os.path.splitext(f)[1].lower() in supported_exts:
                 target_files.append(f)
 
         # 5. Tooling & Framework PR Bypass ($0 Spend)

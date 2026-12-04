@@ -314,13 +314,14 @@ environment. `SERVICES` limits a release to some services.
 | `ALLOWED_REPOS` | set by `deploy.sh` | Repositories the service acts on |
 | `DASHBOARD_URL` | placeholder | Base URL used in gate and report links; set it if you put a UI in front of the API |
 | `CM_MAX_SCAN_FILES` | 20 (1–100) | Changed files scanned per PR head; files over the limit keep the gate failing |
-| `CM_FIND_TIMEOUT_SEC` / `CM_VERIFY_TIMEOUT_SEC` / `CM_FIX_TIMEOUT_SEC` | 600 / 1200 / 1200 | Per-run cm deadlines (60–3000 s) |
+| `CM_FIND_TIMEOUT_SEC` / `CM_VERIFY_TIMEOUT_SEC` / `CM_FIX_TIMEOUT_SEC` | 600 / 1200 / 1200 | Per-run cm deadlines (60–3600 s) |
 | `CM_MAINTENANCE_INTERVAL_SEC` | 300 on Cloud Run | In-process maintenance sweep; 0 disables it |
 | `CM_STALE_TASK_SEC` | 600 (600–21600) | Heartbeat age after which in-flight work counts as abandoned |
 | `CM_COMMENT_RETENTION_DAYS` | 365 (at least 31) | How long comment de-duplication records are kept |
 | `CM_DISABLE_SANDBOX` | `true` in `deploy.sh` | Cloud Run containers are already ephemeral; set `false` (or deploy with `--keep-cm-sandbox`) to enforce the nested CLI sandbox |
 | `CM_STALL_DETECTION` | `on` in `deploy.sh` | Aborts stalled CLI sessions cleanly with fail-closed exit code `50` |
 | `CM_MONOREPO_FILE_THRESHOLD` | `10000` | File-count threshold enabling monorepo sparse-checkout scoping on `/verify` and `/fix` |
+| `SCAN_SKIP_PREFIXES` | `backend/,frontend/,scripts/,scratch/,configs/,.github/,.gemini/` | Comma-separated path prefixes skipped by PR scans; set to `""` to scan all folders (e.g., monorepos with app code in `backend/` or `frontend/`) |
 | `GEMINI_MODEL_NAME` | `gemini-4-hydrogen` | Default CodeMender and Vertex AI Gemini model (`--model` in `deploy.sh`) |
 
 ## Operations
@@ -338,14 +339,16 @@ environment. `SERVICES` limits a release to some services.
 ## Known limitations
 
 - **No web dashboard** in this release. The services expose an API only.
-- **Skipped paths.** Changes under `backend/`, `frontend/`, `scripts/`, `scratch/`, `configs/`,
-  `.github/` and `.gemini/` are treated as tooling: the scan is skipped and the gate passes.
-  **If your application code lives under one of these folders, edit that list in
-  `backend/main.py` before deploying.**
+- **Skipped paths.** By default, changes under `backend/`, `frontend/`, `scripts/`, `scratch/`,
+  `configs/`, `.github/` and `.gemini/` are treated as tooling and skipped. Override via the
+  `SCAN_SKIP_PREFIXES` environment variable (set `SCAN_SKIP_PREFIXES=""` to scan all paths when
+  your application code lives under those folders).
 - One protected repository per deployment (`--repo`).
 
 ## More architecture docs
 
+- [`docs/LARGE_REPO_ARCHITECTURE.md`](docs/LARGE_REPO_ARCHITECTURE.md): scale tiers, partial-clone
+  manifest prefetching, GCS profile caching, model selection benchmarks, and live monorepo telemetry.
 - [`parallel_execution_flows.md`](parallel_execution_flows.md): same-commit locking, cross-commit
   concurrency, finding sharding and draft-PR superseding.
 - [`enterprise_private_gitops_vpc_architecture.md`](enterprise_private_gitops_vpc_architecture.md):

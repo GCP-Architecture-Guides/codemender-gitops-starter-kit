@@ -50,6 +50,7 @@ class MonorepoConfigSchemaTest(unittest.TestCase):
         self.assertEqual(cfg["model"], "gemini-4-hydrogen")
         self.assertIn(".tf", cfg["scan"]["extensions"]["include"])
         self.assertIn(".test.ts", cfg["scan"]["extensions"]["exclude"])
+        self.assertIn("testsuite", cfg["scan"]["exclude_dirs"])
         self.assertNotIn("samples", cfg["scan"]["exclude_dirs"])
         self.assertNotIn("sample", cfg["scan"]["exclude_dirs"])
         self.assertIs(cfg["output"]["plain"], True)
@@ -59,6 +60,22 @@ class MonorepoConfigSchemaTest(unittest.TestCase):
         policy = yaml.safe_load(monorepo_profile.render_command_policy_yaml())
         self.assertIn("block_patterns", policy)
         self.assertTrue(any("npm install" in p for p in policy["block_patterns"]))
+        self.assertTrue(any("git" in p and "log" in p for p in policy["block_patterns"]))
+
+    def test_scale_tier_and_production_file_pruning(self):
+        self.assertEqual(monorepo_profile.classify_repo_scale(100, 50)["scale_tier"], "small")
+        self.assertEqual(monorepo_profile.classify_repo_scale(100, 50)["diff_max_neighbors"], 10)
+        self.assertEqual(monorepo_profile.classify_repo_scale(3000, 900)["scale_tier"], "large")
+        self.assertEqual(monorepo_profile.classify_repo_scale(3000, 900)["diff_max_neighbors"], 3)
+        mega = monorepo_profile.classify_repo_scale(138707, 75506)
+        self.assertEqual(mega["scale_tier"], "mega")
+        self.assertEqual(mega["diff_max_neighbors"], 0)
+        self.assertTrue(mega["enable_sparse_checkout"])
+
+        self.assertTrue(monorepo_profile.is_pruned_production_file("src/App.tsx"))
+        self.assertTrue(monorepo_profile.is_pruned_production_file("samples/vulnerable_app.py"))
+        self.assertFalse(monorepo_profile.is_pruned_production_file("testsuite/integration/Test.java"))
+        self.assertFalse(monorepo_profile.is_pruned_production_file("src/App.test.tsx"))
 
 
 class MonorepoProfilerAndCacheTest(unittest.TestCase):
@@ -241,6 +258,82 @@ class SparseCheckoutAndDeploySizingTest(unittest.TestCase):
                 monorepo_profile.compute_sparse_paths(str(reused), ["packages/auth/src/login.ts"]),
                 ["packages/auth", "packages/auth/src"],
             )
+
+    def test_partial_clone_manifest_prefetch_one_hop_deps_and_skip_prefixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "packages" / "shared" / "src").mkdir(parents=True)
+            (src / "packages" / "app" / "src").mkdir(parents=True)
+            (src / "java-core" / "src").mkdir(parents=True)
+            (src / "java-web" / "src").mkdir(parents=True)
+            (src / "gradle-lib").mkdir(parents=True)
+            (src / "gradle-svc").mkdir(parents=True)
+            (src / "packages" / "shared" / "package.json").write_text(json.dumps({"name": "@mono/shared"}))
+            (src / "packages" / "shared" / "src" / "index.ts").write_text("export const x = 1;\n")
+            (src / "packages" / "app" / "package.json").write_text(
+                json.dumps({"name": "@mono/app", "dependencies": {"@mono/shared": "workspace:*"}})
+            )
+            (src / "packages" / "app" / "src" / "index.ts").write_text("export const y = 2;\n")
+            (src / "java-core" / "pom.xml").write_text(
+                '<project xmlns="http://maven.apache.org/POM/4.0.0"><artifactId>core</artifactId></project>\n'
+            )
+            (src / "java-web" / "pom.xml").write_text(
+                '<project xmlns="http://maven.apache.org/POM/4.0.0"><artifactId>web</artifactId>'
+                "<dependencies><dependency><artifactId>core</artifactId></dependency></dependencies></project>\n"
+            )
+            (src / "java-web" / "src" / "Main.java").write_text("class Main {}\n")
+            (src / "settings.gradle").write_text("include ':gradle-lib', ':gradle-svc'\n")
+            (src / "gradle-lib" / "build.gradle").write_text("// lib\n")
+            (src / "gradle-svc" / "build.gradle").write_text("dependencies { implementation project(':gradle-lib') }\n")
+            subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=src, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=src, check=True)
+            subprocess.run(["git", "config", "uploadpack.allowFilter", "true"], cwd=src, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=src, check=True)
+
+            # Partial clone batch-fetches manifests without checking out source files
+            partial = root / "partial"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--no-checkout", "--no-tags", f"file://{src}", str(partial)],
+                check=True,
+            )
+            meta = monorepo_profile.extract_workspace_metadata(str(partial))
+            self.assertEqual(meta["node_aliases"].get("@mono/shared"), "packages/shared/src/index.ts")
+            self.assertIn("packages/shared", meta["package_deps"].get("packages/app", []))
+            self.assertIn("java-core", meta["package_deps"].get("java-web", []))
+            self.assertIn("gradle-lib", meta["package_deps"].get("gradle-svc", []))
+            self.assertFalse((partial / "java-web" / "src" / "Main.java").exists())
+
+            sparse = monorepo_profile.compute_sparse_paths(
+                str(partial), ["java-web/src/Main.java"], package_deps=meta["package_deps"]
+            )
+            self.assertEqual(sparse, ["java-core", "java-web", "java-web/src"])
+
+            # Respect max_extra_dirs cap
+            capped = monorepo_profile.compute_sparse_paths(
+                str(src),
+                ["packages/app/src/index.ts"],
+                package_deps={"packages/app": [f"packages/d{i}" for i in range(10)]},
+                max_extra_dirs=2,
+            )
+            self.assertEqual(len([d for d in capped if d.startswith("packages/d")]), 2)
+
+            # Loader includes both module-map aliases and CM_AUTO_STUB_MISSING fallback
+            self.assertIn("module-map.json", monorepo_profile.NODE24_TS_LOADER_SOURCE)
+            self.assertIn("CM_AUTO_STUB_MISSING", monorepo_profile.NODE24_TS_LOADER_SOURCE)
+
+        # SCAN_SKIP_PREFIXES override in backend/main.py
+        from tests.main_loader import import_real_main
+        main_mod = import_real_main()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SCAN_SKIP_PREFIXES", None)
+            self.assertIn("backend/", main_mod.get_scan_skip_prefixes())
+        with mock.patch.dict(os.environ, {"SCAN_SKIP_PREFIXES": ""}):
+            self.assertEqual(main_mod.get_scan_skip_prefixes(), ())
+        with mock.patch.dict(os.environ, {"SCAN_SKIP_PREFIXES": "docs, .github/"}):
+            self.assertEqual(main_mod.get_scan_skip_prefixes(), ("docs/", ".github/"))
 
     def test_deploy_sh_sizing_defaults_and_invalid_sizing_rejected(self):
         deploy_sh = os.path.join(REPO_ROOT, "deploy.sh")
