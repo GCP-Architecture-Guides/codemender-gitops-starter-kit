@@ -64,7 +64,7 @@ class GlobalGemini(Gemini):
 adk_agent = Agent(
     name="BigQueryAnalyticsAgentCore",
     description="Core ADK Agent for querying the BigQuery Analytics database.",
-    model=GlobalGemini(model=os.getenv("VERTEX_MODEL", "gemini-3.8-flash")),
+    model=GlobalGemini(model=os.getenv("VERTEX_MODEL", "gemini-4-hydrogen")),
     instruction=build_agent_instruction(),
     tools=tools_list
 )

@@ -251,13 +251,52 @@ class GitWorkspace:
         url = self._remote_url()
         logger.info(f"Cloning repository '{self.repo}' (target: '{branch}', is_sha={is_sha}) into {self.workspace_path}...")
         
+        clone_flags = ["--no-tags"]
+        if url.startswith(("http://", "https://")):
+            clone_flags.append("--filter=blob:none")
         if is_sha:
-            cmd = ["git", "clone", url, str(self.workspace_path)]
+            cmd = ["git", "clone", *clone_flags, url, str(self.workspace_path)]
             await self._run_command(cmd, cwd=self.workspace_path.parent)
             await self._run_command(["git", "checkout", branch], cwd=self.workspace_path)
         else:
-            cmd = ["git", "clone", "--branch", branch, url, str(self.workspace_path)]
+            cmd = ["git", "clone", *clone_flags, "--branch", branch, url, str(self.workspace_path)]
             await self._run_command(cmd, cwd=self.workspace_path.parent)
+
+    async def apply_sparse_checkout(self, paths: list[str]) -> bool:
+        """Scopes large monorepo checkouts to cone-mode directories containing target files."""
+        dirs = [p.strip() for p in (paths or []) if p and p.strip()]
+        if not dirs or not self.workspace_path.exists():
+            return False
+        try:
+            await self._run_command(["git", "sparse-checkout", "init", "--cone"], cwd=self.workspace_path)
+            await self._run_command(["git", "sparse-checkout", "set", "--", *dirs], cwd=self.workspace_path)
+            logger.info(f"Applied cone sparse-checkout to {len(dirs)} directory(ies) in {self.workspace_path}")
+            return True
+        except Exception as err:
+            logger.warning(f"Could not apply sparse-checkout ({dirs}): {err}")
+            return False
+
+    async def disable_sparse_checkout(self) -> bool:
+        """Restores full working-tree checkout when reusing a previously sparse workspace."""
+        sparse_file = self.workspace_path / ".git" / "info" / "sparse-checkout"
+        if not sparse_file.is_file():
+            return False
+        try:
+            enabled, _ = await self._run_command(
+                ["git", "config", "--bool", "--get", "core.sparseCheckout"],
+                cwd=self.workspace_path,
+            )
+            if enabled.strip().lower() != "true":
+                return False
+        except Exception:
+            return False
+        try:
+            await self._run_command(["git", "sparse-checkout", "disable"], cwd=self.workspace_path)
+            logger.info(f"Disabled sparse-checkout in {self.workspace_path}")
+            return True
+        except Exception as err:
+            logger.warning(f"Could not disable sparse-checkout in {self.workspace_path}: {err}")
+            return False
 
     async def _head_sha(self) -> str:
         stdout, _ = await self._run_command(["git", "rev-parse", "HEAD"])

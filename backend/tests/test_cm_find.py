@@ -207,6 +207,18 @@ class CmFindExitCodeTest(unittest.TestCase):
         self.assertTrue(cm_tools.cli_reports_clean_scan(out))
         self.assertEqual(self._runs(), 1)
 
+    def test_exit_50_fails_closed_even_with_table_or_clean_text_and_never_retries(self):
+        for stdout_text, stderr_text in (
+            (FINDINGS_STDOUT, "Error: execution duration limit reached"),
+            (CLEAN_STDOUT, "Error: stall detected"),
+        ):
+            state = os.path.join(self._tmp.name, f"state50-{self._testMethodName}-{abs(hash(stdout_text))}.json")
+            self.state_path = state
+            with self.assertRaises(cm_tools.CmCommandError) as err:
+                self._run([(50, stdout_text, stderr_text)])
+            self.assertIn("exit code 50", str(err.exception))
+            self.assertEqual(self._runs(), 1)
+
     def test_failure_reports_the_cli_error_line_not_its_log(self):
         # cm logged its agent's steps to stderr; the reason was only on the last line.
         stderr = (
@@ -295,6 +307,7 @@ class CmBypassWarningTest(unittest.TestCase):
                 mock.patch.object(cm_tools, "resolve_model", lambda *a, **k: "gemini-3.8-flash"):
             self.assertEqual(asyncio.run(cm_tools.cm_find("sess", "vulnerable_app.py")), "ok")
         self.assertEqual(calls, [["cm", "find", "vulnerable_app.py", "-y", "--bypass-warning",
+                                  "--plain", "--enable-bash", "--duration", "570s",
                                   "--model", "gemini-3.8-flash"]])
 
     def test_every_find_verify_fix_argv_passes_bypass_warning(self):

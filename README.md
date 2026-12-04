@@ -81,7 +81,7 @@ Key behaviors:
 
 ```
 .
-├── Dockerfile                    # Polyglot runtime image (Python, Go, Java, Node.js, SQLite) + the cm CLI
+├── Dockerfile                    # Polyglot runtime image (Python, Go, Java, Node 24 LTS, ripgrep, fd, zstd, SQLite) + cm CLI 0.26.0
 ├── deploy.sh                     # One-time bootstrap: APIs, Firestore, bucket, secrets, Cloud Run services
 ├── backend/                      # FastAPI service: webhook, PR scan worker, PR commands, merge gate
 │   └── tests/                    # Unit tests (run by scripts/check.sh)
@@ -163,6 +163,11 @@ from stdin, so it never appears in your shell history or process list.
 ```bash
 read -rs GITHUB_PAT   # paste the fine-grained token, then press Enter
 printf '%s' "$GITHUB_PAT" | ./deploy.sh --project "$PROJECT_ID" --region "$REGION" --repo "$REPO" --token-stdin
+
+# Optional sizing & model overrides (defaults shown):
+# ./deploy.sh ... --sizing monorepo --model gemini-4-hydrogen   # 8 vCPU / 32 GiB Gen2, scale-to-zero
+# ./deploy.sh ... --sizing standard                             # 4 vCPU / 16 GiB Gen2, scale-to-zero
+# ./deploy.sh ... --sizing small --keep-cm-sandbox              # 2 vCPU / 4 GiB, min-instances=1, nested CLI sandbox on
 unset GITHUB_PAT
 ```
 
@@ -249,6 +254,25 @@ completed scan that covered every changed file. Dismissals are recorded in BigQu
 
 ---
 
+## Cloud Run Sizing & Cost Guide
+
+Large multi-service repositories and monorepos require substantial memory and wall-clock headroom for deep static analysis, workspace git operations, and verification builds. `deploy.sh` accepts `--sizing monorepo|standard|small` (default: **`monorepo`**) and defaults to **`gemini-4-hydrogen`**:
+
+| Service | `--sizing monorepo` (Default) | `--sizing standard` | `--sizing small` | Why |
+| :--- | :--- | :--- | :--- | :--- |
+| **`codemender-backend`** | **8 vCPU / 32 GiB (Gen2)**<br>`--timeout=3600`, `--min-instances=0`, `--max-instances=4` | **4 vCPU / 16 GiB (Gen2)**<br>`--timeout=1800`, `--min-instances=0`, `--max-instances=2` | **2 vCPU / 4 GiB (Gen2)**<br>`--timeout=600`, `--min-instances=1`, `--max-instances=1` | Prevents OOM kills & 10-min timeouts on large TypeScript/Go/Java repos |
+| **`codemender-webhook`** | 2 vCPU / 4 GiB (`--min-instances=1`) | 2 vCPU / 4 GiB (`--min-instances=1`) | 2 vCPU / 4 GiB (`--min-instances=1`) | Thin webhook receiver only needs fast ingress acks |
+
+**Why oversizing `codemender-backend` has minimal cost impact:** Because `codemender-backend` runs with `--min-instances=0` in `monorepo` and `standard` profiles, idle Cloud Run cost is **\$0**. You are only billed per-second during active `/scan`, `/verify`, and `/fix` jobs—a 10-minute burst on `8 vCPU / 32 GiB` costs pennies compared to repeated failed runs, retries, and developer wait time from undersized containers.
+
+### Monorepo Optimizations (`cm 0.26.0` & GCS Profile Cache)
+
+Informed by real-world 138k-file monorepo benchmarks:
+- **Pin `cm 0.26.0` + `gemini-4-hydrogen` + Node 24 LTS + `ripgrep`/`fd`/`zstd`:** Uses `--plain`, `--duration` (inside the Cloud Run deadline), `--enable-bash`, `--skip-toolchain-check`, `--no-reset`, and `CM_STALL_DETECTION=on`.
+- **Fail-Closed Exit Code `50`:** Budget/stall cutoffs (exit `50`) always fail the merge gate closed (`error`) instead of reporting a partial scan as clean.
+- **Blobless Clones & Cone Sparse-Checkout:** Remotes clone with `--filter=blob:none --no-tags`; when a repository meets `CM_MONOREPO_FILE_THRESHOLD` (default `10000` files), `/verify` and `/fix` scope checkouts via `git sparse-checkout set --cone`.
+- **GCS Neutral Runtime Profile Cache (`_repo_profiles/`):** Stores neutral language/manifest hints and a Node 24 TypeScript `module.registerHooks` loader outside the workspace (`~/.codemender/profiles/`) without copying repo instructions or polluting `git status`.
+
 ## Security model
 
 - **No public invocation.** The services are created with `--no-allow-unauthenticated`. Only the
@@ -259,7 +283,7 @@ completed scan that covered every changed file. Dismissals are recorded in BigQu
 - **Command authorization.** Slash commands need write or admin permission. Dismissals and gate
   overrides need the maintain or admin role.
 - **Isolation.** The image runs as an unprivileged user. `cm` subprocesses get an allowlisted
-  environment with no tokens or secrets, run inside the cm OS sandbox, and the `cm` download is
+  environment with no tokens or secrets, isolated per-request in ephemeral Cloud Run containers (with `CM_DISABLE_SANDBOX=true` set by `deploy.sh` by default; pass `--keep-cm-sandbox` or set `CM_DISABLE_SANDBOX=false` to keep the nested OS sandbox enabled too), and the `cm` download is
   checked against a pinned SHA-256.
 - **Merge-gate integrity.** A failed, partial, cancelled or interrupted scan sets the gate to
   `error` or `failure`, never `success`.
@@ -294,7 +318,10 @@ environment. `SERVICES` limits a release to some services.
 | `CM_MAINTENANCE_INTERVAL_SEC` | 300 on Cloud Run | In-process maintenance sweep; 0 disables it |
 | `CM_STALE_TASK_SEC` | 600 (600–21600) | Heartbeat age after which in-flight work counts as abandoned |
 | `CM_COMMENT_RETENTION_DAYS` | 365 (at least 31) | How long comment de-duplication records are kept |
-| `CM_DISABLE_SANDBOX` | unset | Emergency lever only: disables the cm OS sandbox |
+| `CM_DISABLE_SANDBOX` | `true` in `deploy.sh` | Cloud Run containers are already ephemeral; set `false` (or deploy with `--keep-cm-sandbox`) to enforce the nested CLI sandbox |
+| `CM_STALL_DETECTION` | `on` in `deploy.sh` | Aborts stalled CLI sessions cleanly with fail-closed exit code `50` |
+| `CM_MONOREPO_FILE_THRESHOLD` | `10000` | File-count threshold enabling monorepo sparse-checkout scoping on `/verify` and `/fix` |
+| `GEMINI_MODEL_NAME` | `gemini-4-hydrogen` | Default CodeMender and Vertex AI Gemini model (`--model` in `deploy.sh`) |
 
 ## Operations
 

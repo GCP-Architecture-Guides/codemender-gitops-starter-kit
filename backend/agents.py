@@ -44,7 +44,7 @@ client = genai.Client(
 )
 
 # Use standard model name for Vertex AI (checking GEMINI_MODEL_NAME first, then GEMINI_MODEL, then fallback)
-MODEL_NAME = os.environ.get("GEMINI_MODEL_NAME") or os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+MODEL_NAME = os.environ.get("GEMINI_MODEL_NAME") or os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen")
 
 # The dashboard-triggered `cm fix` runs through cm_tools._run_cm_cmd; its deadline is
 # CM_FIX_TIMEOUT_SEC (cm_tools.cm_command_timeout).

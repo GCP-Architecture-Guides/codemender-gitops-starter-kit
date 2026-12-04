@@ -40,7 +40,12 @@
 #   --token-stdin           Read the GitHub token for a new GITHUB_TOKEN secret from stdin
 #   --iap-audience AUD      IAP audience of the dashboard's load balancer backend
 #   --runtime-sa EMAIL      Runtime service account for new services (default: Cloud Run default)
-#   --model NAME            Gemini model (default: gemini-3.8-flash)
+#   --model NAME            Gemini model (default: gemini-4-hydrogen)
+#   --sizing PROFILE        Backend sizing profile: monorepo (default: 8 vCPU/32Gi Gen2,
+#                           min-instances=0), standard (4 vCPU/16Gi, min-instances=0),
+#                           or small (2 vCPU/4Gi, min-instances=1)
+#   --keep-cm-sandbox       Keep cm CLI nested sandbox enabled (default: CM_DISABLE_SANDBOX=true
+#                           because Cloud Run containers are already ephemeral)
 #   -h, --help
 # ==============================================================================
 set -euo pipefail
@@ -52,10 +57,12 @@ SHA=""
 TOKEN_STDIN=false
 IAP_AUDIENCE=""
 RUNTIME_SA=""
-MODEL="gemini-3.8-flash"
+MODEL="gemini-4-hydrogen"
+SIZING="monorepo"
+DISABLE_CM_SANDBOX="true"
 FIRESTORE_LOCATION="nam5"
 
-usage() { sed -n '19,45p' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
+usage() { sed -n '19,50p' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -67,12 +74,42 @@ while [[ $# -gt 0 ]]; do
         --iap-audience) IAP_AUDIENCE="$2"; shift 2 ;;
         --runtime-sa) RUNTIME_SA="$2"; shift 2 ;;
         --model) MODEL="$2"; shift 2 ;;
+        --sizing) SIZING="$2"; shift 2 ;;
+        --keep-cm-sandbox) DISABLE_CM_SANDBOX="false"; shift ;;
         -h|--help) usage 0 ;;
         *) echo "Unknown option: $1" >&2; usage 2 ;;
     esac
 done
 
 [[ -n "$PROJECT_ID" && -n "$REPO" ]] || { echo "error: --project and --repo are required" >&2; usage 2; }
+
+case "${SIZING}" in
+    monorepo)
+        BACKEND_CPU="8"
+        BACKEND_MEMORY="32Gi"
+        BACKEND_TIMEOUT="3600"
+        BACKEND_MIN_INSTANCES="0"
+        BACKEND_MAX_INSTANCES="4"
+        ;;
+    standard)
+        BACKEND_CPU="4"
+        BACKEND_MEMORY="16Gi"
+        BACKEND_TIMEOUT="1800"
+        BACKEND_MIN_INSTANCES="0"
+        BACKEND_MAX_INSTANCES="2"
+        ;;
+    small)
+        BACKEND_CPU="2"
+        BACKEND_MEMORY="4Gi"
+        BACKEND_TIMEOUT="600"
+        BACKEND_MIN_INSTANCES="1"
+        BACKEND_MAX_INSTANCES="1"
+        ;;
+    *)
+        echo "Unknown --sizing profile '${SIZING}' (expected: monorepo, standard, small)" >&2
+        exit 2
+        ;;
+esac
 
 SHA="${SHA:-$(git rev-parse HEAD)}"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/cloud-run-source-deploy/codemender-backend:${SHA}"
@@ -129,7 +166,10 @@ COMMON_ENV="MOCK_MODE=false,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},CODEMENDER_PROJEC
 COMMON_ENV+=",CLOUD_ML_PROJECT_ID=${PROJECT_ID},CLOUD_ML_REGION=${REGION},GEMINI_LOCATION=${REGION}"
 COMMON_ENV+=",GOOGLE_CLOUD_LOCATION=global,GOOGLE_GENAI_USE_VERTEXAI=True"
 COMMON_ENV+=",GEMINI_MODEL_NAME=${MODEL},VERTEX_MODEL=${MODEL},CODEMENDER_SCAN_MODEL=${MODEL},CODEMENDER_FIX_MODEL=${MODEL}"
+COMMON_ENV+=",CM_STALL_DETECTION=on,CM_DISABLE_SANDBOX=${DISABLE_CM_SANDBOX}"
 COMMON_ENV+=",GITHUB_REPOSITORY=${REPO},ALLOWED_REPOS=${REPO}"
+
+echo "Deploy sizing='${SIZING}' (backend: ${BACKEND_CPU} vCPU/${BACKEND_MEMORY}, timeout=${BACKEND_TIMEOUT}s, min=${BACKEND_MIN_INSTANCES}, max=${BACKEND_MAX_INSTANCES}, CM_DISABLE_SANDBOX=${DISABLE_CM_SANDBOX})"
 IAP_ENV=""
 if [[ -n "$IAP_AUDIENCE" ]]; then
     IAP_ENV=",IAP_AUDIENCE=${IAP_AUDIENCE}"
@@ -160,7 +200,9 @@ create_service codemender-webhook \
     --set-secrets="GITHUB_TOKEN=GITHUB_TOKEN:latest,GITHUB_WEBHOOK_SECRET=GITHUB_WEBHOOK_SECRET:latest"
 
 create_service codemender-backend \
-    --port=9080 --cpu=2 --memory=4Gi --concurrency=1 --min-instances=1 --max-instances=1 --ingress=all \
+    --port=9080 --cpu="${BACKEND_CPU}" --memory="${BACKEND_MEMORY}" --execution-environment=gen2 \
+    --timeout="${BACKEND_TIMEOUT}" --concurrency=1 \
+    --min-instances="${BACKEND_MIN_INSTANCES}" --max-instances="${BACKEND_MAX_INSTANCES}" --ingress=all \
     --set-env-vars="${COMMON_ENV},PARALLEL_SHARDING_THRESHOLD=4${IAP_ENV}" \
     --set-secrets="GITHUB_TOKEN=GITHUB_TOKEN:latest"
 

@@ -230,8 +230,8 @@ def summarize_findings(data: str, question: str) -> str:
         "Write in simple, clear business language. Focus on trends, outliers, or key figures."
     )
     try:
-        model_tier = os.getenv("VERTEX_MODEL", "gemini-3.8-flash")
-        loc = "global" if ("3." in model_tier or "gemini-3" in model_tier) else os.getenv("GEMINI_LOCATION", "us-central1")
+        model_tier = os.getenv("VERTEX_MODEL", "gemini-4-hydrogen")
+        loc = "global" if ("4-" in model_tier or "3." in model_tier or "gemini-3" in model_tier or "gemini-4" in model_tier) else os.getenv("GEMINI_LOCATION", "us-central1")
         client = genai.Client(vertexai=True, project=_get_bq_client().project, location=loc)
         response = client.models.generate_content(
             model=model_tier,
@@ -402,9 +402,9 @@ def get_vulnerability_lifecycle_audit(finding_id_or_fingerprint: str) -> str:
     return execute_safe_query(sql)
 
 async def chat_with_analytics_agent(message: str) -> str:
-    model_tier = os.getenv("VERTEX_MODEL", "gemini-3.8-flash")
+    model_tier = os.getenv("VERTEX_MODEL", "gemini-4-hydrogen")
     proj = os.getenv("GOOGLE_CLOUD_PROJECT")
-    loc = "global" if ("3." in model_tier or "gemini-3" in model_tier) else os.getenv("GEMINI_LOCATION", "us-central1")
+    loc = "global" if ("4-" in model_tier or "3." in model_tier or "gemini-3" in model_tier or "gemini-4" in model_tier) else os.getenv("GEMINI_LOCATION", "us-central1")
     client = genai.Client(
         vertexai=True,
         project=proj,

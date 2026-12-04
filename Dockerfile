@@ -27,6 +27,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     curl \
     unzip \
+    ripgrep \
+    fd-find \
+    zstd \
+    procps \
     build-essential \
     gcc \
     g++ \
@@ -36,7 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sqlite3 \
     default-jdk \
     maven \
-    && curl -fsSL https://deb.nodesource.com/setup_18.x | bash - \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system --add safe.directory "*" \
@@ -76,12 +81,13 @@ COPY backend/ ./
 
 
 # Install the CodeMender CLI inside the container path.
-# Pinned (not the moving `stable` channel) so every build is reproducible. 0.16.0 is the version
-# validated on 2026-10-22. Bump deliberately and re-test find/verify/fix when changing it.
-# The download is verified against CM_CLI_SHA256 (sha256 of the 0.16.0 linux-amd64 zip, recorded
-# 2026-10-23); update both values together when bumping the version.
-ARG CM_CLI_VERSION=0.16.0
-ARG CM_CLI_SHA256=a78f89337e567092c1238ca57ecd44769438469f278bacefb0442312dd212cc0
+# Pinned (not the moving `stable` channel) so every build is reproducible. 0.26.0 includes
+# native monorepo improvements (--plain, --duration, --enable-bash, --skip-toolchain-check,
+# --no-reset, stall detection, and exit-50 budget signalling). Bump deliberately when changing.
+# The download is verified against CM_CLI_SHA256 (sha256 of the 0.26.0 linux-amd64 zip);
+# update both values together when bumping the version.
+ARG CM_CLI_VERSION=0.26.0
+ARG CM_CLI_SHA256=3b43b2f74e3f5949379904e59acada53a3fdb6c7de8720bb97c65a7a966d79ff
 RUN curl -fsSL -o cm-linux-amd64.zip "https://artifactregistry.googleapis.com/download/v1/projects/cmoc-prod/locations/us/repositories/codemender-cli-production/files/cm%3A${CM_CLI_VERSION}%3Acm-linux-amd64.zip:download?alt=media" \
     && echo "${CM_CLI_SHA256}  cm-linux-amd64.zip" | sha256sum -c - \
     && unzip cm-linux-amd64.zip \
@@ -90,9 +96,9 @@ RUN curl -fsSL -o cm-linux-amd64.zip "https://artifactregistry.googleapis.com/do
     && rm cm-linux-amd64.zip \
     && cm --version
 
-# The cm OS-level sandbox stays on (the cm >= 0.16 default); this image never disables it.
-# Emergency lever only: an operator can set CM_DISABLE_SANDBOX=true on the Cloud Run service
-# (the cm env allowlist in backend/cm_tools.py forwards it to the CLI).
+# The image leaves the cm OS-level sandbox on by default; deploy.sh sets CM_DISABLE_SANDBOX=true
+# on ephemeral Cloud Run services (overridable via --keep-cm-sandbox or CM_DISABLE_SANDBOX=false),
+# and backend/cm_tools.py forwards the variable via its allowlist.
 
 # 9080, not 8080: cm verification starts sample apps on common ports such as Spring's 8080.
 EXPOSE 9080
