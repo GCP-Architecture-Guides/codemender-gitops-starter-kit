@@ -23,7 +23,9 @@ Usage:
     safe_text = redact(text)     # for strings that are persisted outside the logging system
 """
 
+import base64
 import logging
+import os
 import re
 
 _REDACTION_RULES = (
@@ -165,3 +167,177 @@ def install_log_redaction() -> None:
         for handler in list(target.handlers):
             _attach(handler)
     _install_record_factory()
+
+
+# ---------------------------------------------------------------------------
+# Verification artifact sanitization (blocks credential files & leaks before
+# uploading sandbox .exploit/ trees to Cloud Storage).
+# ---------------------------------------------------------------------------
+_SENSITIVE_DIR_NAMES = frozenset({
+    ".git", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".gcloud", ".m2",
+})
+_SENSITIVE_DIR_PAIRS = (
+    (".config", "gh"),
+    (".config", "gcloud"),
+)
+_SENSITIVE_FILE_NAMES = frozenset({
+    ".gitconfig", ".git-credentials", ".netrc", "_netrc", ".npmrc",
+    ".yarnrc", ".yarnrc.yml", ".pypirc", ".pgpass", ".my.cnf", ".boto",
+    "hosts.yml", "credentials", "credentials.json",
+    "application_default_credentials.json", "adc.json",
+    "service-account.json", "service_account.json", "settings.xml",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts", "authorized_keys",
+})
+_SENSITIVE_FILE_EXTS = frozenset({
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx",
+})
+_SAFE_ENV_FILENAMES = frozenset({
+    ".env.example", ".env.sample", ".env.template", ".env.dist",
+})
+_ARTIFACT_SECRET_ENV_VARS = (
+    "GITHUB_TOKEN", "GITHUB_PR_TOKEN", "GITHUB_FLEET_TOKEN",
+    "GITHUB_WEBHOOK_SECRET", "GH_TOKEN", "GOOGLE_API_KEY",
+)
+
+_ARTIFACT_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_ARTIFACT_GIT_URL_CRED_RE = re.compile(
+    r"(https?://[^:@/\s\"']{1,64}:)([^@/\s\"']{8,})(@(?:github\.com|gitlab\.com|bitbucket\.org))"
+)
+_ARTIFACT_X_ACCESS_TOKEN_RE = re.compile(r"(x-access-token:)(?!\[REDACTED\])([^@/\s\"']{8,})(@)")
+_ARTIFACT_BASIC_AUTH_RE = re.compile(r"(authorization:\s*basic\s+)([A-Za-z0-9+/=]{16,})", re.IGNORECASE)
+_ARTIFACT_GCP_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
+_ARTIFACT_GCP_OAUTH_RE = re.compile(r"\bya29\.[0-9A-Za-z._-]{20,}\b")
+_ARTIFACT_AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+
+_ARTIFACT_SECRET_BYTES_RES = (
+    re.compile(rb"(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,})"),
+    re.compile(rb"x-access-token:(?!\[REDACTED\])[^@/\s\"']{8,}@"),
+    re.compile(rb"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(rb"ya29\.[0-9A-Za-z._-]{20,}"),
+    re.compile(rb"AKIA[0-9A-Z]{16}"),
+)
+
+
+def is_sensitive_artifact_path(rel_path: str) -> bool:
+    """Returns True if ``rel_path`` points to a credential file or sandbox home/root dotfile."""
+    norm = str(rel_path or "").replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts:
+        return False
+    lower_parts = [p.lower() for p in parts]
+
+    for comp in lower_parts[:-1]:
+        if comp in _SENSITIVE_DIR_NAMES:
+            return True
+    for i in range(len(lower_parts) - 1):
+        if (lower_parts[i], lower_parts[i + 1]) in _SENSITIVE_DIR_PAIRS:
+            return True
+    for idx, comp in enumerate(lower_parts[:-1]):
+        if comp in ("home", "root"):
+            if any(sub.startswith(".") for sub in lower_parts[idx + 1:]):
+                return True
+
+    base = lower_parts[-1]
+    if base in _SENSITIVE_FILE_NAMES:
+        return True
+    if (base == ".env" or base.startswith(".env.")) and base not in _SAFE_ENV_FILENAMES:
+        return True
+    if base.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
+        return True
+    _, ext = os.path.splitext(base)
+    return ext in _SENSITIVE_FILE_EXTS
+
+
+def _collect_artifact_runtime_secrets(extra_secrets=None) -> list[str]:
+    secrets = []
+    seen = set()
+
+    def _add(val: str) -> None:
+        s = (val or "").strip()
+        if len(s) >= 12 and s not in seen:
+            seen.add(s)
+            secrets.append(s)
+
+    for var in _ARTIFACT_SECRET_ENV_VARS:
+        val = os.environ.get(var, "").strip()
+        if len(val) >= 12:
+            _add(val)
+            if "GITHUB" in var or var == "GH_TOKEN":
+                _add(base64.b64encode(f"x-access-token:{val}".encode("utf-8")).decode("ascii"))
+    for s in (extra_secrets or ()):
+        _add(s)
+    secrets.sort(key=len, reverse=True)
+    return secrets
+
+
+def redact_artifact_text(text: str, extra_secrets=None) -> str:
+    """Redacts cloud/VCS credentials from artifact text while preserving localhost PoC headers."""
+    if not text:
+        return text
+    runtime_secrets = _collect_artifact_runtime_secrets(extra_secrets)
+    out = text
+    for sec in runtime_secrets:
+        if sec in out:
+            out = out.replace(sec, "[REDACTED_SECRET]")
+    out = _ARTIFACT_GITHUB_TOKEN_RE.sub("[REDACTED_GITHUB_TOKEN]", out)
+    out = _ARTIFACT_X_ACCESS_TOKEN_RE.sub(r"\1[REDACTED]\3", out)
+    out = _ARTIFACT_GIT_URL_CRED_RE.sub(r"\1[REDACTED]\3", out)
+
+    def _mask_basic(m):
+        prefix, b64_val = m.group(1), m.group(2)
+        try:
+            decoded = base64.b64decode(b64_val).decode("utf-8", errors="ignore")
+        except Exception:
+            decoded = ""
+        if (
+            decoded.lower().startswith("x-access-token:")
+            or _ARTIFACT_GITHUB_TOKEN_RE.search(decoded)
+            or any(sec in decoded or sec == b64_val for sec in runtime_secrets)
+        ):
+            return f"{prefix}[REDACTED]"
+        return m.group(0)
+
+    out = _ARTIFACT_BASIC_AUTH_RE.sub(_mask_basic, out)
+    out = _ARTIFACT_GCP_API_KEY_RE.sub("[REDACTED_GCP_API_KEY]", out)
+    out = _ARTIFACT_GCP_OAUTH_RE.sub("[REDACTED_GCP_OAUTH_TOKEN]", out)
+    out = _ARTIFACT_AWS_KEY_RE.sub("[REDACTED_AWS_KEY]", out)
+    return out
+
+
+def has_unredacted_secret_bytes(data: bytes, extra_secrets=None) -> bool:
+    """Fail-closed check for secret patterns inside raw artifact bytes."""
+    if not data:
+        return False
+    for sec in _collect_artifact_runtime_secrets(extra_secrets):
+        if sec.encode("utf-8", errors="ignore") in data:
+            return True
+    return any(pat.search(data) for pat in _ARTIFACT_SECRET_BYTES_RES)
+
+
+def prepare_verification_artifact_upload(file_path, rel_path: str, extra_secrets=None):
+    """Evaluates one verification artifact file before GCS upload.
+
+    Returns ``(action, payload)`` where ``action`` is one of:
+      - ``"skip_sensitive"``: credential file / sandbox home dotfile; do not upload.
+      - ``"skip_secret"``: binary or text file still containing unredacted secret bytes.
+      - ``"upload_redacted"``: ``payload`` is the redacted UTF-8 string to upload.
+      - ``"upload_file"``: ``payload`` is None; safe to upload ``file_path`` as-is.
+    """
+    if is_sensitive_artifact_path(rel_path):
+        return ("skip_sensitive", None)
+    with open(file_path, "rb") as f:
+        raw_bytes = f.read()
+    is_binary = b"\x00" in raw_bytes[:8192]
+    if is_binary:
+        if has_unredacted_secret_bytes(raw_bytes, extra_secrets):
+            return ("skip_secret", None)
+        return ("upload_file", None)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    sanitized = redact_artifact_text(text, extra_secrets)
+    if has_unredacted_secret_bytes(sanitized.encode("utf-8"), extra_secrets):
+        return ("skip_secret", None)
+    if sanitized != text:
+        return ("upload_redacted", sanitized)
+    return ("upload_file", None)

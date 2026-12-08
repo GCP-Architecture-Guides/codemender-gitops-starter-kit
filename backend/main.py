@@ -728,6 +728,7 @@ async def require_maintainer(repo_name: str, commenter: str, command: str, pr_nu
 async def upload_verification_artifacts(commit_sha: str, workspace_path: str, finding_id: str) -> list[dict]:
     """Finds all files in the local .exploit/ directory of the workspace and uploads them to GCS under a finding-specific subfolder."""
     from google.cloud import storage
+    from log_redaction import prepare_verification_artifact_upload
     project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "your-project-id")
     bucket_name = f"{project_id}-artifacts"
     exploit_dir = Path(workspace_path) / ".exploit"
@@ -744,13 +745,25 @@ async def upload_verification_artifacts(commit_sha: str, workspace_path: str, fi
         for file_path in exploit_dir.rglob("*"):
             if file_path.is_file():
                 relative_path = file_path.relative_to(exploit_dir)
-                gcs_blob_path = f"sessions/{commit_sha}/.exploit/{finding_id}/{relative_path}"
+                rel_str = relative_path.as_posix()
+                action, payload = prepare_verification_artifact_upload(file_path, rel_str)
+                if action == "skip_sensitive":
+                    logger.warning(f"Skipping sensitive verification artifact path: {rel_str}")
+                    continue
+                if action == "skip_secret":
+                    logger.warning(f"Skipping verification artifact with unredacted secret bytes: {rel_str}")
+                    continue
+                gcs_blob_path = f"sessions/{commit_sha}/.exploit/{finding_id}/{rel_str}"
                 blob = bucket.blob(gcs_blob_path)
-                blob.upload_from_filename(str(file_path))
+                if action == "upload_redacted":
+                    logger.info(f"Redacted credential pattern(s) before uploading verification artifact: {rel_str}")
+                    blob.upload_from_string(payload, content_type="text/plain; charset=utf-8")
+                else:
+                    blob.upload_from_filename(str(file_path))
                 
                 url = f"https://console.cloud.google.com/storage/browser/_details/{bucket_name}/{gcs_blob_path}?project={project_id}"
                 uploaded.append({
-                    "name": str(relative_path),
+                    "name": rel_str,
                     "url": url,
                     "local_path": str(file_path)
                 })
