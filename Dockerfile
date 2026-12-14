@@ -84,10 +84,10 @@ COPY backend/ ./
 # Pinned (not the moving `stable` channel) so every build is reproducible. 0.26.0 includes
 # native monorepo improvements (--plain, --duration, --enable-bash, --skip-toolchain-check,
 # --no-reset, stall detection, and exit-50 budget signalling). Bump deliberately when changing.
-# The download is verified against CM_CLI_SHA256 (sha256 of the 0.26.0 linux-amd64 zip);
+# The download is verified against CM_CLI_SHA256 (sha256 of the 0.27.0 linux-amd64 zip);
 # update both values together when bumping the version.
-ARG CM_CLI_VERSION=0.26.0
-ARG CM_CLI_SHA256=3b43b2f74e3f5949379904e59acada53a3fdb6c7de8720bb97c65a7a966d79ff
+ARG CM_CLI_VERSION=0.27.0
+ARG CM_CLI_SHA256=374793633e1bfe56435d8f99dbdcf697b613b901d61d11d6bb621c8f1343524d
 RUN curl -fsSL -o cm-linux-amd64.zip "https://artifactregistry.googleapis.com/download/v1/projects/cmoc-prod/locations/us/repositories/codemender-cli-production/files/cm%3A${CM_CLI_VERSION}%3Acm-linux-amd64.zip:download?alt=media" \
     && echo "${CM_CLI_SHA256}  cm-linux-amd64.zip" | sha256sum -c - \
     && unzip cm-linux-amd64.zip \
